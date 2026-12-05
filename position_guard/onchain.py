@@ -260,6 +260,13 @@ def cmd_watch(args: argparse.Namespace) -> int:
     last_level: dict[str, str] = {}
     failures: dict[str, int] = {}
     log(f"watching {len(addrs)} address(es) on {args.chain} every {args.interval}s via {client.rpc_url}")
+    if args.telegram:
+        # Startup ping: proves the service is running this command and that
+        # Telegram is configured. Deliberately omits the RPC URL (may hold a key).
+        send_telegram(
+            f"position-guard started: watching {len(addrs)} address(es) on {args.chain}, "
+            f"every {args.interval}s. You will be alerted when the health level gets worse."
+        )
     try:
         while True:
             for addr in addrs:
