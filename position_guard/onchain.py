@@ -31,6 +31,9 @@ Environment variables (all optional):
                              one "max", e.g.
                              "1.2:0.01/0.01,1.5:0.03/0.05,2:0.05/0.10,3:0.25/0.25,max:0.30/0.30"
                              (a zone applies when HF <= its upper bound)
+    Bot commands (while `watch --telegram` runs): send /health to the bot to get
+    the current health factor. Only your chat (TELEGRAM_CHAT_ID) and chats listed
+    in --notify are answered. Disable with --no-commands.
     POSITION_GUARD_NOTIFY    extra recipients, "0xADDR=CHATID,0xADDR2=CHATID2":
                              alerts for that address also go to that chat
                              (same as repeating --notify ADDR=CHATID)
@@ -46,6 +49,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass
 
@@ -341,6 +345,91 @@ def log(msg: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Telegram bot commands (/health)
+# ---------------------------------------------------------------------------
+
+HELP_TEXT = "Commands:\n/health - current health factor of your wallet(s)\n/help - this message"
+
+
+def build_allowed(addrs: list[str], notify: dict[str, list[str]], no_copy: bool) -> dict[str, list[str]]:
+    """chat_id -> addresses that chat may query."""
+    allowed: dict[str, list[str]] = {}
+    owner = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if owner:
+        allowed[owner] = [a for a in addrs if not (no_copy and a.lower() in notify)]
+    for addr_l, chats in notify.items():
+        original = next((a for a in addrs if a.lower() == addr_l), addr_l)
+        for chat in chats:
+            lst = allowed.setdefault(chat, [])
+            if original not in lst:
+                lst.append(original)
+    return allowed
+
+
+def handle_update(upd: dict, allowed: dict[str, list[str]], client, reply) -> None:
+    """Answer one Telegram update. reply(chat_id, text) sends the answer."""
+    msg = upd.get("message") or {}
+    text = (msg.get("text") or "").strip()
+    chat = str((msg.get("chat") or {}).get("id", ""))
+    if not text.startswith("/") or not chat:
+        return
+    cmd = text.split()[0].split("@")[0].lower()
+    if chat not in allowed:
+        reply(chat, f"This chat is not authorized. Your chat ID is {chat} "
+                    "(send it to the owner to be added).")
+        return
+    if cmd in ("/start", "/help"):
+        reply(chat, HELP_TEXT)
+    elif cmd in ("/health", "/salud", "/status"):
+        parts = []
+        for addr in allowed[chat]:
+            try:
+                parts.append(alert_text(client.get_account(addr)))
+            except OnChainError as exc:
+                parts.append(f"{addr[:6]}…{addr[-4:]}: could not read ({exc})")
+        reply(chat, "\n\n".join(parts) or "No wallets are configured for this chat.")
+    else:
+        reply(chat, "Unknown command.\n" + HELP_TEXT)
+
+
+def command_loop(allowed: dict[str, list[str]], chain: str, stop: threading.Event) -> None:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    base = f"https://api.telegram.org/bot{token}"
+    client = OnChainAaveClient(chain)
+    try:
+        httpx.post(f"{base}/setMyCommands", timeout=15.0, json={"commands": [
+            {"command": "health", "description": "Current health factor"},
+            {"command": "help", "description": "List commands"},
+        ]})
+    except httpx.HTTPError:
+        pass
+    offset = None
+    warned_conflict = False
+    log("bot commands enabled: /health")
+    while not stop.is_set():
+        try:
+            payload: dict = {"timeout": 25, "allowed_updates": ["message"]}
+            if offset is not None:
+                payload["offset"] = offset
+            r = httpx.post(f"{base}/getUpdates", json=payload, timeout=35.0)
+            if r.status_code == 409:
+                if not warned_conflict:
+                    log("bot commands: another program is reading this bot's updates "
+                        "(webhook or second poller); /health will not work")
+                    warned_conflict = True
+                stop.wait(30)
+                continue
+            r.raise_for_status()
+            for upd in r.json().get("result", []):
+                offset = upd["update_id"] + 1
+                handle_update(upd, allowed, client, lambda c, t: send_telegram(t, c))
+        except (httpx.HTTPError, ValueError, KeyError) as exc:
+            # Never print the exception text: it contains the bot token in the URL.
+            log(f"bot commands: poll failed ({type(exc).__name__})")
+            stop.wait(10)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -404,6 +493,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
             addrs.append(a)
     if not addrs:
         raise SystemExit("error: provide --address / --notify or set POSITION_GUARD_ADDRESS")
+    stop_event = threading.Event()
+    if args.telegram and not args.once and not args.no_commands \
+            and os.environ.get("TELEGRAM_BOT_TOKEN"):
+        allowed = build_allowed(addrs, notify, args.no_copy)
+        threading.Thread(target=command_loop, args=(allowed, args.chain, stop_event),
+                         daemon=True).start()
     last_level: dict[str, str] = {}
     last_sent: dict[str, float] = {}
     anchors: dict[str, float] = {}
@@ -483,6 +578,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 return 0
             time.sleep(args.interval)
     except KeyboardInterrupt:
+        stop_event.set()
         log("stopped")
         return 0
 
@@ -504,6 +600,8 @@ def main(argv: list[str] | None = None) -> int:
             sp.add_argument("--notify", action="append", metavar="ADDR=CHAT_ID",
                             help="also send alerts for ADDR to this Telegram chat "
                                  "(repeatable; the address is watched automatically)")
+            sp.add_argument("--no-commands", action="store_true",
+                            help="do not answer bot commands such as /health")
             sp.add_argument("--no-copy", action="store_true",
                             help="alerts for addresses given with --notify go ONLY to that "
                                  "chat, not to you")
