@@ -507,6 +507,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
     log(f"watching {len(addrs)} address(es) on {args.chain} every {args.interval}s via {host}")
     log("step zones (HF <= : down/up): " + ", ".join(
         f"{'max' if b == float('inf') else b}: {d}/{u}" for b, (d, u) in ACTIVE_ZONES))
+    if os.environ.get("POSITION_GUARD_STEP_DOWN") or os.environ.get("POSITION_GUARD_STEP_UP"):
+        log("NOTE: POSITION_GUARD_STEP_DOWN/STEP_UP are set and OVERRIDE the zones: "
+            f"down={os.environ.get('POSITION_GUARD_STEP_DOWN') or 'zone'}, "
+            f"up={os.environ.get('POSITION_GUARD_STEP_UP') or 'zone'}")
     log("levels (HF <=): " + ", ".join(f"{n} {b:.2f}" for n, b in zip(LEVEL_NAMES, BOUNDS)))
     if args.telegram:
         # Startup ping: proves the service is running this command and that
@@ -550,6 +554,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 anchor = anchors.get(addr)
                 if hfv is not None and anchor is not None:
                     down, up = steps_for(hfv)
+                    log(f"   last alert at HF {anchor:.3f}: next alert if HF <= {anchor - down:.3f} "
+                        f"(step -{down}) or >= {anchor + up:.3f} (step +{up})")
                     if down > 0 and hfv <= anchor - down + 1e-9:
                         step_from = anchor
                     elif up > 0 and hfv >= anchor + up - 1e-9:
