@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from pathlib import Path
 
@@ -26,8 +27,16 @@ FIXTURE_DIR = Path(__file__).parent / "fixtures"
 
 # The Graph hosted-service endpoints (free tier, no key). Both are the public
 # subgraphs used by Aave v3 and Compound v3 dashboards.
-AAVE_V3_ENDPOINT = "https://api.thegraph.com/subgraphs/name/aave/protocol-v3"
-COMPOUND_V3_ENDPOINT = "https://api.thegraph.com/subgraphs/name/mason/compound-v3"
+# Override with environment variables to point at a different chain or at The
+# Graph's decentralized network (gateway.thegraph.com, needs an API key).
+AAVE_V3_ENDPOINT = os.environ.get(
+    "AAVE_V3_ENDPOINT",
+    "https://api.thegraph.com/subgraphs/name/aave/protocol-v3",
+)
+COMPOUND_V3_ENDPOINT = os.environ.get(
+    "COMPOUND_V3_ENDPOINT",
+    "https://api.thegraph.com/subgraphs/name/mason/compound-v3",
+)
 
 COINGECKO_ENDPOINT = "https://api.coingecko.com/api/v3/simple/price"
 
@@ -105,6 +114,9 @@ SYMBOL_TO_CG_ID = {
     "AAVE": "aave",
     "UNI": "uniswap",
     "LDO": "lido-dao",
+    "WMATIC": "matic-network",
+    "WPOL": "polygon-ecosystem-token",
+    "POL": "polygon-ecosystem-token",
 }
 
 
