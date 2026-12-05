@@ -1,237 +1,414 @@
-<div align="center">
+# 🛡️ position-guard-polygon
 
-# 🛡️ position-guard
+Self-hosted **health-factor monitor for Aave v3**. It reads your position **directly from the Aave Pool contract** (no subgraph, no price feed, no API key beyond an optional RPC), tracks the health factor (HF), and warns you on **Telegram** before liquidators do. It runs on **Polygon, Ethereum, Arbitrum, Optimism and Avalanche**, and can watch several wallets, even on different chains, and route each wallet's alerts to its own owner.
 
-Your DeFi **health monitor** — tracks Aave v3 / Compound v3 positions, computes health factors, and alerts you in plain English before liquidators do.
-
-[![CI](https://img.shields.io/github/actions/workflow/status/pxlcrtiv/position-guard/ci.yml?branch=main&label=CI&logo=github)](https://github.com/pxlcrtiv/position-guard/actions)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue?logo=python&logoColor=white)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![The Graph](https://img.shields.io/badge/The%20Graph-public%20subgraphs-6747ED?logo=ethereum)](https://thegraph.com/)
-[![Aave v3](https://img.shields.io/badge/Aave%20v3-supported-2EBAC6)](https://aave.com/)
-[![Compound v3](https://img.shields.io/badge/Compound%20v3-supported-00D395)](https://compound.finance/)
-[![CoinGecko](https://img.shields.io/badge/CoinGecko-prices-8A9B68)](https://www.coingecko.com/)
-[![Telegram](https://img.shields.io/badge/Telegram-optional-26A5E4)](https://core.telegram.org/bots)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
-[![Stars](https://img.shields.io/github/stars/pxlcrtiv/position-guard?logo=github)](https://github.com/pxlcrtiv/position-guard/stargazers)
-[![Forks](https://img.shields.io/github/forks/pxlcrtiv/position-guard?logo=github)](https://github.com/pxlcrtiv/position-guard/forks)
-[![Last commit](https://img.shields.io/github/last-commit/pxlcrtiv/position-guard?label=last%20commit)](https://github.com/pxlcrtiv/position-guard/commits/main)
-[![Repo size](https://img.shields.io/github/repo-size/pxlcrtiv/position-guard?label=size)](https://github.com/pxlcrtiv/position-guard)
+[![Aave v3](https://img.shields.io/badge/Aave%20v3-on--chain-2EBAC6)](https://aave.com/)
+[![Telegram](https://img.shields.io/badge/Telegram-alerts-26A5E4)](https://core.telegram.org/bots)
 
-</div>
+> ⚠️ **Not financial advice; not a liquidation service.** This tool only *reads* public data and tells you what it sees. It never touches your funds. Always confirm numbers against the protocol UI ([app.aave.com](https://app.aave.com)) before acting. Interest accrues every block, so small differences are normal.
 
-DeFi positions don't blow up slowly — they cross **health factor (HF) 1.0** and
-liquidators take your collateral before you've opened the dashboard tab. HF
-is the number that matters, and most tools make you hunt for it.
-
-**position-guard watches it for you.** It reads your Aave v3 / Compound v3
-positions from The Graph's public subgraphs (free, no API key), computes the
-health factor, tracks it against thresholds, and writes a plain-English alert
-when it matters — **LLM-written when you configure one, deterministic
-templates by default**:
-
-> "Your ETH position on aave-v3 is at 1.12 HF with only ~$763 of breathing room. This is liquidation-adjacent — top up or repay today."
-
-Alerts land in the terminal, in a self-contained web preview page, and
-optionally on **Telegram** (one env var). No keys, no accounts, no paid APIs
-to get started — the demo runs fully offline on bundled fixtures.
-
-> ⚠️ **Not financial advice; not a liquidation service.** Health factors here
-> are simplified approximations of protocol math. Always confirm against the
-> protocol UI before acting. This tool never touches your funds — it only reads
-> public data and tells you what it sees.
+This is a fork of [`pxlcrtiv/position-guard`](https://github.com/pxlcrtiv/position-guard) (MIT). The fork adds the on-chain monitor in [`position_guard/onchain.py`](position_guard/onchain.py) and everything documented below.
 
 ---
 
-## What it does
+## Contents
 
-- 📡 **Subgraph client** for Aave v3 and Compound v3 (The Graph hosted
-  service, free tier, no key) — with an automatic fallback to bundled
-  GraphQL fixture responses when the endpoint is unreachable.
-- 🧮 **Health-factor math** for both protocols, tested against hand-computed
-  golden fixtures (Aave v3 uses per-asset liquidation thresholds; Compound v3
-  uses borrow collateralization percents). Also computes **margin to
-  liquidation** ($) and a per-asset **liquidation price**.
-- 🚦 **Threshold state machine**: `healthy → watch → warning → critical →
-  liquidation`, alerting on *downgrades* (and optionally recoveries), with
-  per-level dedupe so a stuck position nags once, not every poll.
-- 🧠 **Alert writer**, two interchangeable backends:
-  - `template` — deterministic, offline, zero-dependency (default)
-  - `llm` — any OpenAI-compatible endpoint; **degrades gracefully** to
-    templates on any failure so alerts are never silently dropped
-- 🗄️ **SQLite history** (stdlib `sqlite3`) — every snapshot and alert is
-  stored; `history` replays what happened and when.
-- 📄 **Web preview** — a standalone dark-themed HTML page (no JS, no network)
-  rendering the position, the HF bar, and the alert. The keyless demo.
-- 📱 **Telegram** (optional) — state-change alerts via the Bot API; a plain
-  HTTPS post, so no extra dependencies.
-- 🔁 **Scheduler loop** — `watch` polls on an interval and alerts on change;
-  Ctrl-C clean, `--once` for cron.
+- [Why a fork? (the subgraph problem)](#why-a-fork-the-subgraph-problem)
+- [Features](#features)
+- [Quickstart](#quickstart)
+- [Command reference](#command-reference)
+- [Watching several wallets and chains](#watching-several-wallets-and-chains)
+- [Alert levels](#alert-levels)
+- [Step alerts (every X points of HF)](#step-alerts-every-x-points-of-hf)
+- [Telegram setup](#telegram-setup)
+- [Who receives what (friends and privacy)](#who-receives-what-friends-and-privacy)
+- [Bot commands](#bot-commands)
+- [Emergency escalation (Pushover)](#emergency-escalation-pushover)
+- [Environment variables](#environment-variables)
+- [Deploying on Easypanel](#deploying-on-easypanel)
+- [Troubleshooting](#troubleshooting)
+- [Limitations](#limitations)
+- [Original subgraph CLI](#original-subgraph-cli)
+- [Security notes](#security-notes)
+- [Credits and license](#credits-and-license)
 
-## Tech stack
+---
 
-| Layer | Choice |
-|---|---|
-| Language | Python ≥ 3.10 (`click` CLI, dataclasses, `httpx`), ruff-linted |
-| Data | The Graph hosted subgraphs (Aave v3 `aave/protocol-v3`, Compound v3 `mason/compound-v3`) with bundled fixture fallback |
-| Prices | CoinGecko free `/simple/price`, TTL cache, bundled fallback |
-| Alerts | Template backend (default) + optional OpenAI-compatible LLM backend, graceful degradation |
-| Storage | SQLite (stdlib `sqlite3`), snapshots + deduped alert history |
-| Notifications | Telegram Bot API (optional, one env var), rich terminal, standalone HTML preview |
-| CI | GitHub Actions — pytest ×2 Python versions + ruff + demo smoke |
+## Why a fork? (the subgraph problem)
 
-## Demo (zero keys, offline, ~3 s)
+The upstream project reads positions from The Graph's **legacy hosted service** (`api.thegraph.com/subgraphs/name/...`). That service now rejects requests (`auth error: malformed API key`), so the original `position-guard watch` silently falls back to **bundled demo data**. It then reports a synthetic position (HF 1.12) that has nothing to do with your wallet.
 
-```bash
-pip install -e .            # or: pip install -r requirements.txt
-position-guard demo         # Aave v3 fixture; --protocol compound-v3 for the other
-```
+Reading the subgraph also has accuracy issues: balances and prices come in raw units that need conversion, and subgraph data can be stale between interactions.
 
-![position-guard demo terminal output](docs/preview.svg)
+The on-chain monitor avoids all of that. It calls `Pool.getUserAccountData(address)` through a JSON-RPC endpoint, so the health factor is **exactly the number the protocol itself computes**, on any supported chain.
 
-Real output from `position-guard demo` (bundled synthetic fixture — the same
-data path tests use):
+## Features
 
-```
-───────────────────────────── position-guard demo ──────────────────────────────
-╭──────────────────────────────────────────────────────────────────────────────╮
-│ position-guard · aave-v3             bundled fixture (endpoint unreachable — │
-│                                                         demo/synthetic data) │
-╰──────────────────────────────────────────────────────────────────────────────╯
-address   0xd3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3
-health    1.12  CRITICAL
-side        asset      amount     USD  factor
-collateral    ETH      2.5000  $8,500   82.5%
-debt         USDC  6,250.0000  $6,250       —
-collateral $8,500 · debt $6,250 · margin to liquidation $763
-╭──────────────────── alert · template backend · CRITICAL ─────────────────────╮
-│ Your ETH position on aave-v3 is at 1.12 HF with only ~$763 of breathing      │
-│ room. This is liquidation-adjacent — top up or repay today.                  │
-╰──────────────────────────────────────────────────────────────────────────────╯
-
-✓ web preview written: docs/preview.html
-```
-
-It also writes **`docs/preview.html`** — a standalone page (dark theme, HF
-bar, per-leg table, the alert) you can open in any browser or host anywhere.
-Open it with `position-guard demo --serve` to serve the folder on
-`http://127.0.0.1:8000`.
+- 📡 **Live on-chain data**: one `eth_call` per wallet to the Aave v3 Pool. Needs only `httpx`.
+- 🌐 **Multi-chain**: Ethereum, Polygon, Arbitrum, Optimism, Avalanche. Each address can be on its own chain (`0xABC…@ethereum`).
+- 🚦 **Five alert levels** (`watch → warning → critical → danger → liquidation`) with hysteresis so a position hovering around a boundary does not spam you.
+- 📉 **Step alerts**: a message every time HF moves a set number of points since your *last alert*, with tighter steps closer to liquidation (fully configurable zones).
+- 🔁 **Reminders** every hour while at *critical* or worse.
+- 👥 **Per-wallet recipients**: watch a friend's wallet and send *his* alerts to *his* Telegram chat (optionally without sending you a copy).
+- 🤖 **Bot commands**: send `/health` to your bot to get the current numbers on demand.
+- 🚨 **Emergency escalation** (optional): a loud Pushover emergency alert that bypasses the iPhone silent switch when HF gets very low.
+- 🔒 **Safe logging**: RPC URLs (which can contain API keys) and bot tokens never appear in logs or error messages.
 
 ## Quickstart
 
 ```bash
-# 1. install (Python ≥ 3.10)
-git clone https://github.com/pxlcrtiv/position-guard.git
-cd position-guard
+git clone https://github.com/carlosoboe/position-guard-polygon.git
+cd position-guard-polygon
 python -m venv .venv && source .venv/bin/activate
-pip install -e .            # console script: position-guard
-
-# 2. keyless demo (2 commands, ~3 s, fully offline)
-position-guard demo
-position-guard demo --protocol compound-v3
-
-# 3. check a real address (falls back to labeled fixture data offline)
-position-guard check --address 0xYourAddressHere --protocol aave-v3
-
-# 4. watch it (poll every 60 s, alert on state changes, deduped)
-position-guard watch --address 0xYourAddressHere --interval 60
-
-# 5. replay stored alerts
-position-guard history
-
-# JSON for your own tooling
-position-guard check --address 0xYourAddressHere --json-out
+pip install -e .
 ```
 
-### Live data & the graph
-
-`check` / `watch` query the public subgraphs by default. When the endpoint is
-unreachable (offline, rate-limited, sunsetted hosted service) the client
-**falls back to the bundled fixture** and labels the output
-`bundled fixture (demo/synthetic data)` — you always know what you're looking
-at. Force fixtures with `--offline`.
-
-> The Graph's legacy hosted service has been going through a sunset; when it
-> is down, live mode simply degrades to fixtures (which is exactly why they
-> ship). Swap in any compatible endpoint — the client just needs a GraphQL
-> `user`/`account` JSON shape.
-
-### State severity
-
-| HF range | Level | Alert |
-|---|---|---|
-| ≤ 1.00 | 🔴 liquidation | liquidators can take collateral right now |
-| 1.00 – 1.15 | 🟠 critical | top up / repay today |
-| 1.15 – 1.30 | 🟡 warning | plan the top-up |
-| 1.30 – 1.50 | watch | monitor |
-| \> 1.50 | 🟢 healthy | nothing to do |
-
-Thresholds are constants in `position_guard/state.py` (`Thresholds`) — feed
-your own via `classify(hf, Thresholds(...))`.
-
-### Telegram (optional)
+**1. Read a position once**
 
 ```bash
-export TELEGRAM_BOT_TOKEN="123456:ABC-..."        # from @BotFather
-export TELEGRAM_CHAT_ID="123456789"               # optional; defaults to getMe
-position-guard watch --address 0xYourAddressHere --interval 300 --telegram
+python -m position_guard.onchain check --address 0xYourAddress --chain polygon
 ```
 
-No token → no Telegram, and the tool tells you so. That's it.
+```
+[WARNING] Aave v3 on polygon (0xYour…Addr): HF 1.36. Collateral $100,000, debt $60,000, ~$22,000 of breathing room. A ~26% fall in collateral value would reach liquidation. Plan a top-up or partial repay soon.
+```
 
-### LLM-written alerts (optional)
+Add `--json-out` for machine-readable output.
+
+**2. Watch it and get Telegram alerts**
 
 ```bash
-export POSITION_GUARD_ALERT_BACKEND=llm
-export POSITION_GUARD_LLM_API_KEY="sk-..."        # OpenAI-compatible key
-export POSITION_GUARD_LLM_BASE_URL="https://api.openai.com/v1"   # default; any OpenAI-compatible works
-export POSITION_GUARD_LLM_MODEL="gpt-4o-mini"     # default
-position-guard check --address 0xYourAddressHere
+export TELEGRAM_BOT_TOKEN="123456789:ABC..."
+export TELEGRAM_CHAT_ID="123456789"
+python -m position_guard.onchain watch --address 0xYourAddress --chain polygon --interval 120 --telegram
 ```
 
-Every failure (no key, timeout, non-2xx, malformed response) falls back to
-the deterministic templates — alerts are never dropped.
+You get a startup message right away, then alerts whenever the rules below fire.
 
-## Health factor math (the honest version)
+**3. Sanity check against Aave**
 
-- **Aave v3:** `HF = Σ(collateral_usd_i × liquidation_threshold_i) / Σ(debt_usd)`,
-  where each asset's threshold comes from the reserve (e.g. 82.5% ETH mainnet:
-  0.825). Thresholds are *per asset*, and interest accrual between snapshots
-  isn't modelled — real HF moves every block.
-- **Compound v3:** `HF = Σ(collateral_usd_i × borrow_collateralization_pct_i) / base_borrow_usd`.
-  The Comet subgraph doesn't expose per-account borrow collateralization, so
-  position-guard ships the documented USDC-Comet config as data
-  (`CompoundV3Client._borrow_col_pct`) — review it against the live comet
-  config before trusting live numbers.
-- **Margin to liquidation:** the dollar distance to HF = 1.0 (weighted
-  collateral − debt). "~$763 of breathing room" = a $763 price move against
-  all legs from this snapshot.
-- **Liquidation price:** per collateral asset, the price at which HF crosses
-  1.0 holding everything else fixed.
+Compare the first `check` output with [app.aave.com](https://app.aave.com) (health factor, collateral, debt). If they match, you can trust the alerts.
 
-The math is a monitoring aid. Protocol UI numbers win when they differ.
+## Command reference
 
-## Roadmap / status
+All commands are run as `python -m position_guard.onchain <command>` (inside a virtualenv that has the package installed).
 
-| Item | Status |
+### `check`: read the position(s) once
+
+| Option | Description |
 |---|---|
-| Subgraph client + fixture fallback | ✅ |
-| Health-factor math (golden-tested) + margin + liq price | ✅ |
-| Thresholds + state machine + deduped alerts | ✅ |
-| Alert writer (template + LLM fallback) | ✅ |
-| Telegram send path (optional) | ✅ |
-| SQLite history + CLI (`check`/`watch`/`demo`/`preview`/`history`) | ✅ |
-| Web preview (keyless demo) + README transcript | ✅ |
-| Tests (52, offline) + CI + Daily Green | ✅ |
-| 🔜 More protocols (Spark, Morpho), multi-address watch, alert webhooks | planned |
+| `--address ADDR[@chain]` | Wallet to read. Repeatable. Falls back to `POSITION_GUARD_ADDRESS`. |
+| `--chain CHAIN` | Default chain for addresses without `@chain` (default `polygon`, or `POSITION_GUARD_CHAIN`). |
+| `--json-out` | Print the full result as JSON instead of one line. |
 
-## Related
+JSON fields: `address, chain, collateral_usd, debt_usd, available_borrow_usd, liquidation_threshold, ltv, health_factor, level, margin_usd`. `health_factor` and `margin_usd` are `null` when the wallet has no debt.
 
-- [slither-chat](https://github.com/pxlcrtiv/slither-chat) — smart-contract audit copilot (same alert-writer degradation pattern)
-- [model-ledger](https://github.com/pxlcrtiv/model-ledger) — on-chain provenance for ML models
-- [agent-lab](https://github.com/pxlcrtiv/agent-lab) — zero-dependency AI agent framework
-- [Aave v3 docs](https://docs.aave.com/risk/liquidation) · [Compound v3 docs](https://docs.compound.finance/) — the math this models
+### `watch`: poll continuously and alert
 
-## License
+| Option | Default | Description |
+|---|---|---|
+| `--address ADDR[@chain]` | env | Wallet to watch. Repeatable. Its alerts go to **you** (`TELEGRAM_CHAT_ID`). |
+| `--notify ADDR[@chain]=CHAT_ID` | none | Also watch this wallet and send its alerts to that Telegram chat. Repeatable. |
+| `--chain CHAIN` | `polygon` | Default chain for addresses without `@chain`. |
+| `--interval SECONDS` | `300` | Seconds between polls. `60`–`120` is a good range. |
+| `--telegram` | off | Send alerts to Telegram (needs the bot token). Without it, alerts only go to the log. |
+| `--no-copy` | off | Alerts for `--notify` wallets go **only** to the friend, not to you. |
+| `--no-commands` | off | Do not answer bot commands such as `/health`. |
+| `--remind-minutes N` | `60` | Re-send the alert every N minutes while at *critical* or worse. `0` disables. |
+| `--recoveries` | off | Also alert when the *level* improves (step-up alerts are controlled separately). |
+| `--once` | off | Do a single pass and exit (for cron). |
 
-MIT — see [LICENSE](LICENSE).
+### `test-call`: test the emergency push
+
+```bash
+python -m position_guard.onchain test-call
+```
+
+Sends a fake alert at HF 1.05 through every configured escalation channel and prints which ones accepted it.
+
+## Watching several wallets and chains
+
+Add `@chain` after any address. Without it, the `--chain` default is used.
+
+```bash
+python -m position_guard.onchain watch \
+  --address 0xYOURS \
+  --address 0xYOURS@ethereum \
+  --notify 0xFRIEND@ethereum=987654321 \
+  --chain polygon --interval 120 --telegram
+```
+
+- The same address on two chains is tracked as two independent targets.
+- Addresses used in `--notify` are watched automatically; you do not need to repeat them in `--address`.
+- The startup message and log show a summary such as `watching 2 on polygon, 1 on ethereum`.
+
+**Supported chains and Pool contracts**
+
+| Chain | Aave v3 Pool (default) | Default public RPC |
+|---|---|---|
+| `ethereum` | `0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2` | `ethereum-rpc.publicnode.com` |
+| `polygon` | `0x794a61358D6845594F94dc1DB02A252b5b4814aD` | `polygon-bor-rpc.publicnode.com` |
+| `arbitrum` | `0x794a61358D6845594F94dc1DB02A252b5b4814aD` | `arbitrum-one-rpc.publicnode.com` |
+| `optimism` | `0x794a61358D6845594F94dc1DB02A252b5b4814aD` | `optimism-rpc.publicnode.com` |
+| `avalanche` | `0x794a61358D6845594F94dc1DB02A252b5b4814aD` | `avalanche-c-chain-rpc.publicnode.com` |
+
+Verify the addresses against the [Aave address book](https://aave.com/docs/resources/addresses) and override them with `POOL_ADDRESS[_<CHAIN>]` if needed. **On Ethereum only the main (Core) market is read.** Other Aave v3 instances on Ethereum (for example Prime or Horizon) use different Pool contracts. A wallet that only borrows there will show no position.
+
+**RPC endpoints.** The public endpoints work for testing but can rate-limit. For production, create a free [Alchemy](https://www.alchemy.com/) (or Infura/QuickNode) app per chain and set:
+
+```
+RPC_URL=https://polygon-mainnet.g.alchemy.com/v2/<key>          # the main --chain
+RPC_URL_ETHEREUM=https://eth-mainnet.g.alchemy.com/v2/<key>     # other chains
+```
+
+`RPC_URL` applies **only to the main `--chain`**. Other chains use `RPC_URL_<CHAIN>` or the public default, so a Polygon URL is never used for Ethereum by mistake.
+
+## Alert levels
+
+A wallet's level is based on its HF. A level applies when HF is **at or below** its limit.
+
+| Level | HF at or below | A fall in collateral of about this much reaches liquidation* |
+|---|---|---|
+| 🔴 `liquidation` | 1.00 | 0% (liquidatable now) |
+| 🔴 `danger` | 1.12 | ~11% |
+| 🟠 `critical` | 1.25 | ~20% |
+| 🟡 `warning` | 1.40 | ~29% |
+| 🔵 `watch` | 1.60 | ~37% |
+| 🟢 `healthy` | above 1.60 | more than 37% |
+
+\*`1 − 1/HF`, assuming the debt stays stable and all collateral falls together.
+
+**Aave background:** a position can be liquidated when HF < 1. Between 0.95 and 1.0 a liquidator may repay up to 50% of the debt; at or below 0.95, up to 100%. You also pay a liquidation bonus on the collateral that is seized. See Aave's [liquidation docs](https://aave.com/help/borrowing/liquidations).
+
+**You get an alert when the level gets worse** (and on the very first reading if it is not healthy). Alerts at *critical* or worse repeat every `--remind-minutes` (default 60).
+
+**Hysteresis:** the level improves only once HF clears the boundary by **0.03**. For example, from *warning* (≤1.40) it returns to *watch* only above 1.43. This stops repeated messages when HF hovers around a boundary.
+
+Change the boundaries with five ascending numbers:
+
+```
+POSITION_GUARD_LEVELS=1.0,1.12,1.25,1.40,1.60   # liquidation,danger,critical,warning,watch
+```
+
+The first value must be at least 1.0. An invalid value is reported in the log and the defaults are used.
+
+## Step alerts (every X points of HF)
+
+Besides level changes, you get a message each time HF moves a set number of points **since your last alert**, down or up.
+
+- The reference is the HF at the **last alert** (level change, step alert, or reminder), *not* the previous reading. A slow drift of 0.003 per poll still triggers once the total reaches the step.
+- A reply to `/health` does **not** reset the reference.
+- The reference lives in memory and restarts from the first reading after every restart or redeploy.
+
+**Default zones** (the zone is chosen from the *current* HF; steps are tighter near liquidation):
+
+| HF at or below | Alert on a fall of | Alert on a rise of |
+|---|---|---|
+| 1.25 | 0.01 | 0.03 |
+| 1.40 | 0.02 | 0.05 |
+| above 1.40 | 0.03 | 0.10 |
+
+Example in the 1.25–1.40 zone: last alert at HF 1.40, so the next one comes at **1.38 or lower** or **1.45 or higher**. If you are alerted at 1.38, the new reference is 1.38 and the next alerts are at 1.36 or lower and 1.43 or higher.
+
+**Custom zones:** `upper:down/up`, comma-separated, ending with `max`:
+
+```
+POSITION_GUARD_STEP_ZONES=1.2:0.01/0.01,1.5:0.03/0.05,2:0.05/0.10,3:0.25/0.25,max:0.30/0.30
+```
+
+**Fixed steps for every zone** override the zones. Set a value to `0` to disable that direction:
+
+```
+POSITION_GUARD_STEP_DOWN=0.05
+POSITION_GUARD_STEP_UP=0.10
+```
+
+> If alerts seem to be missing, check the log. With the default `--interval` it prints one line per poll, for example:
+> `last alert at HF 1.368: next alert if HF <= 1.348 (step -0.02) or >= 1.408 (step +0.04)`.
+> At start it also prints the active zones, and warns if `STEP_DOWN`/`STEP_UP` are overriding them.
+
+## Telegram setup
+
+1. In Telegram, open **@BotFather**, send `/newbot`, and copy the **token**.
+2. Open your new bot, press **Start**, and send it any message (a bot cannot message you before that).
+3. Find your **chat ID**: the easiest way is to run the monitor, send `/health` to the bot from your chat, and read the chat ID in its reply, or message **@userinfobot**.
+4. Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`, then run `watch` with `--telegram`.
+
+Test quickly:
+
+```bash
+python -c "from position_guard.onchain import send_telegram; print(send_telegram('position-guard test'))"
+```
+
+`True` means the message was delivered.
+
+**iPhone sounds:** open the bot chat → tap its name → Notifications → Customize → pick a distinct sound. Make sure Telegram is allowed in your Focus modes. Telegram bots cannot override the silent switch; for that, use [Pushover](#emergency-escalation-pushover).
+
+## Who receives what (friends and privacy)
+
+| Message | Goes to |
+|---|---|
+| Alerts for your wallets (`--address`) | You |
+| Alerts for `--notify` wallets | The friend **and** you (a copy) |
+| Alerts for `--notify` wallets with `--no-copy` | The friend only |
+| Startup message and "cannot read wallet" warning | You only |
+| `/health` | Each chat sees only its own wallets |
+
+Ask your friend to open the bot, press **Start**, and send `/health`. The bot replies with his chat ID if he is not authorized yet. Add it as `--notify 0xHIS_ADDRESS[@chain]=HIS_CHAT_ID`.
+
+Only chats you configure can read position data. Any other chat gets a refusal that includes only its own chat ID.
+
+## Bot commands
+
+Available while `watch --telegram` is running (the commands are registered in the bot's `/` menu at startup):
+
+| Command | Reply |
+|---|---|
+| `/health` (also `/salud`, `/status`) | Current HF, level, collateral, debt, margin, and the % fall to liquidation for your wallet(s). |
+| `/help`, `/start` | List of commands. |
+
+Notes:
+
+- Only **one program** can read a bot's messages at a time. If another script or webhook uses the same bot token, the log says `another program is reading this bot's updates` and `/health` will not work. Use a separate bot for each program.
+- Disable commands with `--no-commands`.
+
+## Emergency escalation (Pushover)
+
+Telegram bots cannot place calls or break through the silent switch. For a real alarm, the monitor supports [Pushover](https://pushover.net/) **emergency priority**: a loud siren that repeats every minute until you acknowledge it, and (on iOS, with Critical Alerts allowed) bypasses the silent switch and Focus. Pushover has a small one-time fee per platform.
+
+1. Install the Pushover app and note your **User Key**.
+2. At pushover.net, create an application to get an **API Token**.
+3. Set `PUSHOVER_USER` and `PUSHOVER_TOKEN`.
+4. On iPhone, allow **Critical Alerts** for Pushover (Settings → Notifications → Pushover).
+5. Test: `python -m position_guard.onchain test-call`.
+
+Behaviour:
+
+- Triggers when HF is **at or below `POSITION_GUARD_CALL_BELOW`** (default `1.10`), immediately.
+- Repeats every `POSITION_GUARD_CALL_EVERY_MINUTES` (default `30`) while it stays below.
+- Re-arms when HF recovers above the limit + 0.03.
+- Applies only to **your own wallets** (not to `--notify` wallets).
+
+## Environment variables
+
+All optional unless stated.
+
+### Telegram
+
+| Variable | Description |
+|---|---|
+| `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather. Needed for `--telegram` and bot commands. |
+| `TELEGRAM_CHAT_ID` | Your own chat ID (the owner). Receives alerts for your wallets and copies of friends' alerts. |
+| `POSITION_GUARD_NOTIFY` | Extra recipients, `0xADDR[@chain]=CHATID,0xADDR2=CHATID2`. Same as repeating `--notify`. |
+
+### What to watch
+
+| Variable | Default | Description |
+|---|---|---|
+| `POSITION_GUARD_ADDRESS` | none | Wallet(s) to watch, comma-separated, used when no `--address`/`--notify` is given. Supports `@chain`. |
+| `POSITION_GUARD_CHAIN` | `polygon` | Default chain. |
+
+### RPC and contracts
+
+| Variable | Description |
+|---|---|
+| `RPC_URL` | RPC endpoint for the main `--chain`. Recommended: Alchemy/Infura/QuickNode. |
+| `RPC_URL_ETHEREUM`, `RPC_URL_POLYGON`, `RPC_URL_ARBITRUM`, `RPC_URL_OPTIMISM`, `RPC_URL_AVALANCHE` | RPC endpoint for one specific chain. Takes priority over `RPC_URL`. |
+| `POOL_ADDRESS` | Override the Aave v3 Pool address for the main chain. |
+| `POOL_ADDRESS_<CHAIN>` | Same, for one specific chain (for example `POOL_ADDRESS_ETHEREUM`). |
+
+### Alert rules
+
+| Variable | Default | Description |
+|---|---|---|
+| `POSITION_GUARD_LEVELS` | `1.0,1.12,1.25,1.40,1.60` | Level boundaries: liquidation, danger, critical, warning, watch. |
+| `POSITION_GUARD_STEP_ZONES` | see [Step alerts](#step-alerts-every-x-points-of-hf) | Custom zones `upper:down/up,...,max:down/up`. |
+| `POSITION_GUARD_STEP_DOWN` | zone value | Fixed step for falls. Overrides zones. `0` disables. |
+| `POSITION_GUARD_STEP_UP` | zone value | Fixed step for rises. Overrides zones. `0` disables. |
+
+### Escalation
+
+| Variable | Default | Description |
+|---|---|---|
+| `PUSHOVER_TOKEN` | none | Pushover application API token. |
+| `PUSHOVER_USER` | none | Your Pushover user key. |
+| `POSITION_GUARD_CALL_BELOW` | `1.10` | HF at or below which to escalate. |
+| `POSITION_GUARD_CALL_EVERY_MINUTES` | `30` | Repeat interval while below. |
+
+## Deploying on Easypanel
+
+These settings were used with **Nixpacks** on [Easypanel](https://easypanel.io/). The monitor is a worker: it needs no domain or port.
+
+1. In your project, click **+ Service → App**.
+2. **Source → Github**: your fork (`<you>/position-guard-polygon`), branch `main`, build path `/`.
+3. **Build → Nixpacks**, and set:
+   - **Install Command**
+     ```
+     python -m venv --copies /opt/venv && . /opt/venv/bin/activate && pip install -e .
+     ```
+     (A plain `pip install -e .` fails with `pip: command not found`, because overriding the install step removes Nixpacks' virtualenv creation.)
+   - **Start Command** (use the full venv path):
+     ```
+     /opt/venv/bin/python -m position_guard.onchain watch --address 0xYOURS --notify 0xFRIEND@ethereum=987654321 --chain polygon --interval 120 --telegram --no-copy
+     ```
+4. Click the **Save under the Build section** (the Source section has its own Save button).
+5. **Environment** tab: add `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `RPC_URL`, and any others from [the table above](#environment-variables).
+6. Click **Deploy**. Open the service **Logs** tab. You should see:
+   ```
+   watching 1 on polygon, 1 on ethereum every 120s via polygon-mainnet.g.alchemy.com, ...
+   step zones (HF <= : down/up): ...
+   levels (HF <=): liquidation 1.00, danger 1.12, ...
+   ```
+   and a "position-guard started" message in Telegram.
+
+**Using the Console:** the Console shell uses the system Python, which lacks the project's packages. Always call the venv's interpreter, for example:
+
+```bash
+/opt/venv/bin/python -m position_guard.onchain check --address 0xYOURS --chain polygon
+```
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `pip: command not found` during build | The custom Install Command replaced Nixpacks' venv step. Use the Install Command in [Deploying on Easypanel](#deploying-on-easypanel). |
+| `ModuleNotFoundError: No module named 'httpx'` in the Console | You used the system `python`. Use `/opt/venv/bin/python`. |
+| Logs show the boxed table, `bundled fixture` and `tick 1` | The **old** `position-guard watch` command is still running (demo data). The Start Command was not saved under the **Build** section, or the deploy did not rebuild. Check the `start` row of the Nixpacks box in the build log. |
+| No alert although HF dropped | Compare with the log line `last alert at HF ...: next alert if ...`. Common cause: `POSITION_GUARD_STEP_DOWN`/`STEP_UP` set in the environment, overriding the zones. Also remember steps count from the *last alert* and the poll interval can delay detection. |
+| First alert arrives right after every deploy | Expected: the first reading after a start counts as new when the level is not healthy. State is kept in memory. |
+| Friend's wallet missing from the log | The Start Command has no `--notify`, the file was not deployed, or the line shows `(ethereum)` rather than his full address (only the first 8 characters of an address are logged). |
+| `HF no debt` for a friend on Ethereum | He may not use the main Ethereum market, or has no borrow. Compare with app.aave.com. |
+| `RPC request failed` or `empty RPC result` | Public RPC rate limit (set your own `RPC_URL[_<CHAIN>]`), wrong chain, or wrong Pool address. |
+| `/health` does nothing, log says `another program is reading this bot's updates` | Another process uses the same bot token. Use a separate bot. |
+| `send_telegram` returns `False` | Token or chat ID not set, or that person has not pressed **Start** on the bot. |
+| Telegram silent at night | Allow Telegram in your Focus mode, or use [Pushover](#emergency-escalation-pushover). |
+
+## Limitations
+
+- **State is in memory.** After a restart the step reference and level start again from the first reading. There is no persistent history in the on-chain monitor.
+- **One Pool per chain** (the main Aave v3 market). Other instances need `POOL_ADDRESS_<CHAIN>` (and may not be supported at all).
+- **Totals only.** `getUserAccountData` returns totals in USD, so there are no per-asset liquidation prices in the on-chain monitor.
+- The "% fall to liquidation" assumes stable debt and all collateral moving together. Real positions can be hit harder or softer.
+- Alerts depend on the process, the RPC and the internet connection being up. Polling means a very fast move can be seen up to one interval late.
+- Escalation covers **your** wallets only; friends would need their own setup.
+- Telegram cannot ring your phone or override the silent switch.
+
+## Original subgraph CLI
+
+The upstream commands (`position-guard check|watch|demo|preview|history`) are still in the repo: Aave v3 and Compound v3 via The Graph with a bundled-fixture fallback, a threshold state machine in `position_guard/state.py`, optional LLM-written alerts, SQLite history and a static HTML preview. Their data source (The Graph's legacy hosted service) is down, so **live mode falls back to synthetic fixture data** and labels it `bundled fixture (demo/synthetic data)`. `position-guard demo` is still useful as an offline demo. For real monitoring use `python -m position_guard.onchain` as described above. See the [upstream README](https://github.com/pxlcrtiv/position-guard#readme) for those commands.
+
+## Security notes
+
+- Treat `TELEGRAM_BOT_TOKEN`, `PUSHOVER_TOKEN` and RPC URLs (Alchemy puts the key in the URL) as **secrets**. Keep them in the Environment tab, never in the repo, commits, chats or screenshots.
+- The monitor hides RPC URLs and tokens in logs and error messages (only the RPC host is printed).
+- It only reads public on-chain data, with no private keys, and cannot move funds.
+- Alerts for a friend's wallet include his collateral and debt amounts, so get his consent. The address itself is public on-chain.
+- Unauthorized Telegram chats cannot read any position data.
+
+## Credits and license
+
+Forked from [pxlcrtiv/position-guard](https://github.com/pxlcrtiv/position-guard). The on-chain monitor, multi-chain and recipient routing, alert rules, bot commands and escalation were added in this fork.
+
+MIT. See [LICENSE](LICENSE).
