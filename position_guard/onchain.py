@@ -34,12 +34,9 @@ Environment variables (all optional):
     Bot commands (while `watch --telegram` runs): send /health to the bot to get
     the current health factor. Only your chat (TELEGRAM_CHAT_ID) and chats listed
     in --notify are answered. Disable with --no-commands.
-    Escalation when HF is very low (your own wallets only; both channels optional):
+    Escalation when HF is very low (your own wallets only):
     POSITION_GUARD_CALL_BELOW          HF at or below which to escalate (default 1.10)
     POSITION_GUARD_CALL_EVERY_MINUTES  repeat while still below (default 30)
-    CALLMEBOT_USER           Telegram @username or +phone: free Telegram voice call
-                             via callmebot.com (authorize @CallMeBot_txtbot first)
-    CALLMEBOT_LANG           voice, default en-GB-Standard-B (e.g. es-ES-Standard-B)
     PUSHOVER_TOKEN, PUSHOVER_USER   Pushover emergency alert: loud, bypasses the
                              silent switch / Focus, repeats until you acknowledge it
     POSITION_GUARD_NOTIFY    extra recipients, "0xADDR=CHATID,0xADDR2=CHATID2":
@@ -438,7 +435,7 @@ def command_loop(allowed: dict[str, list[str]], chain: str, stop: threading.Even
 
 
 # ---------------------------------------------------------------------------
-# Escalation: phone call (CallMeBot) and Pushover emergency alert
+# Escalation: Pushover emergency alert
 # ---------------------------------------------------------------------------
 
 
@@ -452,30 +449,17 @@ def _env_num(name: str, default: float) -> float:
 
 def escalation_channels() -> list[str]:
     ch = []
-    if os.environ.get("CALLMEBOT_USER"):
-        ch.append("callmebot")
     if os.environ.get("PUSHOVER_TOKEN") and os.environ.get("PUSHOVER_USER"):
         ch.append("pushover")
     return ch
 
 
 def escalate(hf: float, chain: str, every_minutes: float) -> list[str]:
-    """Phone call + emergency push. Returns the channels that accepted the request.
+    """Emergency push. Returns the channels that accepted the request.
     Failures are logged by exception type only (URLs/bodies may hold secrets)."""
     done = []
     spoken = (f"Alert. Your Aave health factor on {chain} is {hf:.2f}. "
               "Liquidation risk. Check your position now.")
-    user = os.environ.get("CALLMEBOT_USER")
-    if user:
-        try:
-            r = httpx.get("https://api.callmebot.com/start.php", timeout=20.0, params={
-                "user": user, "text": spoken, "rpt": 2, "cc": "missed",
-                "lang": os.environ.get("CALLMEBOT_LANG", "en-GB-Standard-B"),
-            })
-            r.raise_for_status()
-            done.append("callmebot")
-        except httpx.HTTPError as exc:
-            log(f"escalation: CallMeBot failed ({type(exc).__name__})")
     token, puser = os.environ.get("PUSHOVER_TOKEN"), os.environ.get("PUSHOVER_USER")
     if token and puser:
         try:
@@ -494,7 +478,7 @@ def escalate(hf: float, chain: str, every_minutes: float) -> list[str]:
 def cmd_test_call(args: argparse.Namespace) -> int:
     ch = escalation_channels()
     if not ch:
-        print("No escalation channel configured (set CALLMEBOT_USER and/or PUSHOVER_TOKEN + PUSHOVER_USER).")
+        print("No escalation channel configured (set PUSHOVER_TOKEN and PUSHOVER_USER).")
         return 1
     print("channels configured:", ", ".join(ch))
     done = escalate(1.05, args.chain, 30)
@@ -574,7 +558,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
         log(f"escalation: {', '.join(channels)} when HF <= {call_below:.2f}, "
             f"repeating every {call_every:g} min (your own wallets only)")
     else:
-        log("escalation: not configured (no phone call / emergency push)")
+        log("escalation: not configured (no emergency push)")
     stop_event = threading.Event()
     if args.telegram and not args.once and not args.no_commands \
             and os.environ.get("TELEGRAM_BOT_TOKEN"):
@@ -684,7 +668,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="position_guard.onchain", description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
-    tc = sub.add_parser("test-call", help="try the phone call / emergency push now")
+    tc = sub.add_parser("test-call", help="try the emergency push now")
     tc.add_argument("--chain", default="polygon")
     tc.set_defaults(func=cmd_test_call)
     for name in ("check", "watch"):
