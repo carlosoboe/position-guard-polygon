@@ -14,9 +14,11 @@ Environment variables (all optional):
 
     POSITION_GUARD_ADDRESS   default for --address (comma-separated for several)
     POSITION_GUARD_CHAIN     default for --chain (default: polygon)
-    RPC_URL                  override the public RPC endpoint (recommended:
-                             an Alchemy / Infura / QuickNode URL)
-    POOL_ADDRESS             override the Aave v3 Pool contract address
+    RPC_URL                  override the public RPC endpoint of the main --chain
+                             (recommended: an Alchemy / Infura / QuickNode URL)
+    RPC_URL_ETHEREUM, RPC_URL_POLYGON, ...   same, for one specific chain
+    POOL_ADDRESS, POOL_ADDRESS_<CHAIN>       override the Aave v3 Pool address
+    Several chains: add @chain to an address, e.g. 0xABC...@ethereum
     POSITION_GUARD_LEVELS    alert levels as 5 comma-separated health factors:
                              liquidation,danger,critical,warning,watch
                              (default 1.0,1.12,1.25,1.40,1.60)
@@ -261,12 +263,20 @@ class OnChainAaveClient:
         pool: str | None = None,
         timeout: float = 15.0,
         transport: httpx.BaseTransport | None = None,
+        primary: bool = True,
     ) -> None:
         if chain not in CHAINS:
             raise OnChainError(f"unsupported chain '{chain}' (use: {', '.join(CHAINS)})")
         self.chain = chain
-        self.rpc_url = rpc_url or os.environ.get("RPC_URL") or CHAINS[chain]["rpc"]
-        self.pool = pool or os.environ.get("POOL_ADDRESS") or CHAINS[chain]["pool"]
+        # RPC_URL / POOL_ADDRESS apply to the main --chain only; other chains use
+        # RPC_URL_<CHAIN> / POOL_ADDRESS_<CHAIN> (e.g. RPC_URL_ETHEREUM) or defaults.
+        suffix = chain.upper()
+        self.rpc_url = (rpc_url or os.environ.get(f"RPC_URL_{suffix}")
+                        or (os.environ.get("RPC_URL") if primary else None)
+                        or CHAINS[chain]["rpc"])
+        self.pool = (pool or os.environ.get(f"POOL_ADDRESS_{suffix}")
+                     or (os.environ.get("POOL_ADDRESS") if primary else None)
+                     or CHAINS[chain]["pool"])
         self.timeout = timeout
         self._transport = transport
 
@@ -356,23 +366,24 @@ def log(msg: str) -> None:
 HELP_TEXT = "Commands:\n/health - current health factor of your wallet(s)\n/help - this message"
 
 
-def build_allowed(addrs: list[str], notify: dict[str, list[str]], no_copy: bool) -> dict[str, list[str]]:
-    """chat_id -> addresses that chat may query."""
+def build_allowed(targets: list[tuple[str, str]], notify: dict[str, list[str]],
+                  no_copy: bool) -> dict[str, list[str]]:
+    """chat_id -> list of 'addr@chain' that chat may query."""
     allowed: dict[str, list[str]] = {}
     owner = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if owner:
-        allowed[owner] = [a for a in addrs if not (no_copy and a.lower() in notify)]
-    for addr_l, chats in notify.items():
-        original = next((a for a in addrs if a.lower() == addr_l), addr_l)
-        for chat in chats:
+        allowed[owner] = [f"{a}@{c}" for a, c in targets if not (no_copy and target_key(a, c) in notify)]
+    for addr, chain in targets:
+        for chat in notify.get(target_key(addr, chain), []):
             lst = allowed.setdefault(chat, [])
-            if original not in lst:
-                lst.append(original)
+            if f"{addr}@{chain}" not in lst:
+                lst.append(f"{addr}@{chain}")
     return allowed
 
 
-def handle_update(upd: dict, allowed: dict[str, list[str]], client, reply) -> None:
-    """Answer one Telegram update. reply(chat_id, text) sends the answer."""
+def handle_update(upd: dict, allowed: dict[str, list[str]], get_client, reply) -> None:
+    """Answer one Telegram update. get_client(chain) -> OnChainAaveClient;
+    reply(chat_id, text) sends the answer."""
     msg = upd.get("message") or {}
     text = (msg.get("text") or "").strip()
     chat = str((msg.get("chat") or {}).get("id", ""))
@@ -387,20 +398,20 @@ def handle_update(upd: dict, allowed: dict[str, list[str]], client, reply) -> No
         reply(chat, HELP_TEXT)
     elif cmd in ("/health", "/salud", "/status"):
         parts = []
-        for addr in allowed[chat]:
+        for spec in allowed[chat]:
+            addr, _, chain = spec.partition("@")
             try:
-                parts.append(alert_text(client.get_account(addr)))
+                parts.append(alert_text(get_client(chain).get_account(addr)))
             except OnChainError as exc:
-                parts.append(f"{addr[:6]}…{addr[-4:]}: could not read ({exc})")
+                parts.append(f"{addr[:6]}…{addr[-4:]} ({chain}): could not read ({exc})")
         reply(chat, "\n\n".join(parts) or "No wallets are configured for this chat.")
     else:
         reply(chat, "Unknown command.\n" + HELP_TEXT)
 
 
-def command_loop(allowed: dict[str, list[str]], chain: str, stop: threading.Event) -> None:
+def command_loop(allowed: dict[str, list[str]], get_client, stop: threading.Event) -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     base = f"https://api.telegram.org/bot{token}"
-    client = OnChainAaveClient(chain)
     try:
         httpx.post(f"{base}/setMyCommands", timeout=15.0, json={"commands": [
             {"command": "health", "description": "Current health factor"},
@@ -427,7 +438,7 @@ def command_loop(allowed: dict[str, list[str]], chain: str, stop: threading.Even
             r.raise_for_status()
             for upd in r.json().get("result", []):
                 offset = upd["update_id"] + 1
-                handle_update(upd, allowed, client, lambda c, t: send_telegram(t, c))
+                handle_update(upd, allowed, get_client, lambda c, t: send_telegram(t, c))
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             # Never print the exception text: it contains the bot token in the URL.
             log(f"bot commands: poll failed ({type(exc).__name__})")
@@ -499,30 +510,63 @@ def _addresses(arg: list[str] | None) -> list[str]:
     return out
 
 
-def parse_notify(items: list[str] | None) -> dict[str, list[str]]:
-    """Parse ADDR=CHATID entries (CLI flags + POSITION_GUARD_NOTIFY env)."""
+def split_spec(spec: str, default_chain: str) -> tuple[str, str]:
+    """'0xADDR' or '0xADDR@chain' -> (address, chain)."""
+    addr, _, chain = spec.strip().partition("@")
+    chain = (chain or default_chain).strip().lower()
+    if not ADDRESS_RE.match(addr):
+        raise SystemExit(f"error: invalid address {addr!r}")
+    if chain not in CHAINS:
+        raise SystemExit(f"error: unsupported chain {chain!r} (use: {', '.join(CHAINS)})")
+    return addr, chain
+
+
+def target_key(addr: str, chain: str) -> str:
+    return f"{addr.lower()}@{chain}"
+
+
+def parse_notify(items: list[str] | None, default_chain: str):
+    """Parse ADDR[@chain]=CHATID entries (CLI flags + POSITION_GUARD_NOTIFY env).
+    Returns ({target_key: [chat ids]}, [(addr, chain), ...])."""
     raw = list(items or [])
     raw += [x for x in os.environ.get("POSITION_GUARD_NOTIFY", "").split(",") if x.strip()]
     out: dict[str, list[str]] = {}
+    targets: list[tuple[str, str]] = []
     for item in raw:
-        addr, sep, chat = item.strip().partition("=")
-        addr, chat = addr.strip(), chat.strip()
-        if not sep or not ADDRESS_RE.match(addr) or not re.fullmatch(r"-?\d+", chat):
-            raise SystemExit(f"error: bad --notify value {item!r} (use 0xADDRESS=CHAT_ID)")
-        chats = out.setdefault(addr.lower(), [])
+        spec, sep, chat = item.strip().partition("=")
+        chat = chat.strip()
+        if not sep or not re.fullmatch(r"-?\d+", chat):
+            raise SystemExit(f"error: bad --notify value {item!r} (use 0xADDRESS[@chain]=CHAT_ID)")
+        addr, chain = split_spec(spec, default_chain)
+        key = target_key(addr, chain)
+        if key not in out:
+            targets.append((addr, chain))
+        chats = out.setdefault(key, [])
         if chat not in chats:
             chats.append(chat)
-    return out
+    return out, targets
+
+
+def make_client_factory(default_chain: str):
+    cache: dict[str, OnChainAaveClient] = {}
+
+    def get(chain: str) -> OnChainAaveClient:
+        if chain not in cache:
+            cache[chain] = OnChainAaveClient(chain, primary=(chain == default_chain))
+        return cache[chain]
+
+    return get
 
 
 def cmd_check(args: argparse.Namespace) -> int:
-    client = OnChainAaveClient(args.chain)
+    get_client = make_client_factory(args.chain)
     rc = 0
-    for addr in _addresses(args.address):
+    for spec in _addresses(args.address):
+        addr, chain = split_spec(spec, args.chain)
         try:
-            data = client.get_account(addr)
+            data = get_client(chain).get_account(addr)
         except OnChainError as exc:
-            log(f"{addr}: ERROR {exc}")
+            log(f"{addr} ({chain}): ERROR {exc}")
             rc = 1
             continue
         if args.json_out:
@@ -533,22 +577,23 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
-    client = OnChainAaveClient(args.chain)
-    notify = parse_notify(args.notify)
-    addrs: list[str] = []
+    get_client = make_client_factory(args.chain)
+    notify, notify_targets = parse_notify(args.notify, args.chain)
+    targets: list[tuple[str, str]] = []
     seen: set[str] = set()
     sources = list(args.address or [])
     if not sources and not notify:
         sources = [os.environ.get("POSITION_GUARD_ADDRESS", "")]
-    for a in _addresses(sources) if sources else []:
-        if a.lower() not in seen:
-            seen.add(a.lower())
-            addrs.append(a)
-    for a in notify:  # watch every address that has a recipient, even if not in --address
-        if a not in seen:
-            seen.add(a)
-            addrs.append(a)
-    if not addrs:
+    for spec in _addresses(sources) if sources else []:
+        addr, chain = split_spec(spec, args.chain)
+        if target_key(addr, chain) not in seen:
+            seen.add(target_key(addr, chain))
+            targets.append((addr, chain))
+    for addr, chain in notify_targets:  # watch every address that has a recipient
+        if target_key(addr, chain) not in seen:
+            seen.add(target_key(addr, chain))
+            targets.append((addr, chain))
+    if not targets:
         raise SystemExit("error: provide --address / --notify or set POSITION_GUARD_ADDRESS")
     call_below = _env_num("POSITION_GUARD_CALL_BELOW", 1.10)
     call_every = _env_num("POSITION_GUARD_CALL_EVERY_MINUTES", 30)
@@ -562,15 +607,20 @@ def cmd_watch(args: argparse.Namespace) -> int:
     stop_event = threading.Event()
     if args.telegram and not args.once and not args.no_commands \
             and os.environ.get("TELEGRAM_BOT_TOKEN"):
-        allowed = build_allowed(addrs, notify, args.no_copy)
-        threading.Thread(target=command_loop, args=(allowed, args.chain, stop_event),
+        allowed = build_allowed(targets, notify, args.no_copy)
+        threading.Thread(target=command_loop, args=(allowed, get_client, stop_event),
                          daemon=True).start()
     last_level: dict[str, str] = {}
     last_sent: dict[str, float] = {}
     anchors: dict[str, float] = {}
     failures: dict[str, int] = {}
-    host = client.rpc_url.split("//", 1)[-1].split("/", 1)[0]
-    log(f"watching {len(addrs)} address(es) on {args.chain} every {args.interval}s via {host}")
+    per_chain: dict[str, int] = {}
+    for _, c in targets:
+        per_chain[c] = per_chain.get(c, 0) + 1
+    summary = ", ".join(f"{n} on {c}" for c, n in per_chain.items())
+    hosts = ", ".join(sorted({get_client(c).rpc_url.split("//", 1)[-1].split("/", 1)[0]
+                              for _, c in targets}))
+    log(f"watching {summary} every {args.interval}s via {hosts}")
     log("step zones (HF <= : down/up): " + ", ".join(
         f"{'max' if b == float('inf') else b}: {d}/{u}" for b, (d, u) in ACTIVE_ZONES))
     if os.environ.get("POSITION_GUARD_STEP_DOWN") or os.environ.get("POSITION_GUARD_STEP_UP"):
@@ -582,29 +632,30 @@ def cmd_watch(args: argparse.Namespace) -> int:
         # Startup ping: proves the service is running this command and that
         # Telegram is configured. Deliberately omits the RPC URL (may hold a key).
         send_telegram(
-            f"position-guard started: watching {len(addrs)} address(es) on {args.chain}, "
-            f"every {args.interval}s. You will be alerted when the health level gets worse."
+            f"position-guard started: watching {summary}, every {args.interval}s. "
+            "You will be alerted when the health level gets worse."
         )
     try:
         while True:
-            for addr in addrs:
+            for addr, chain in targets:
+                key = target_key(addr, chain)
                 try:
-                    data = client.get_account(addr)
-                    failures[addr] = 0
+                    data = get_client(chain).get_account(addr)
+                    failures[key] = 0
                 except OnChainError as exc:
-                    failures[addr] = failures.get(addr, 0) + 1
-                    log(f"{addr}: ERROR {exc} (failure #{failures[addr]})")
+                    failures[key] = failures.get(key, 0) + 1
+                    log(f"{addr} ({chain}): ERROR {exc} (failure #{failures[key]})")
                     # Tell the user once if monitoring has silently stopped working.
-                    if failures[addr] == 3 and args.telegram:
+                    if failures[key] == 3 and args.telegram:
                         send_telegram(f"position-guard cannot read {addr[:6]}…{addr[-4:]} "
-                                      f"on {args.chain}: {exc}")
+                                      f"on {chain}: {exc}")
                     continue
-                prev = last_level.get(addr)
+                prev = last_level.get(key)
                 level = effective_level(prev, data.health_factor)
                 data.level = level
                 hfv = data.health_factor
                 hf = "no debt" if hfv is None else f"{hfv:.3f}"
-                log(f"{addr[:8]}… HF={hf} level={level}")
+                log(f"{addr[:8]}… ({chain}) HF={hf} level={level}")
                 worse = (prev is None and level != "healthy") or (
                     prev is not None and SEVERITY[level] > SEVERITY[prev]
                 )
@@ -613,11 +664,11 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     args.remind_minutes > 0
                     and prev == level
                     and SEVERITY[level] >= SEVERITY[REMIND_FROM]
-                    and time.time() - last_sent.get(addr, 0) >= args.remind_minutes * 60
+                    and time.time() - last_sent.get(key, 0) >= args.remind_minutes * 60
                 )
                 # HF step alerts, measured from the HF at the last alert (anchor).
                 step_from = None
-                anchor = anchors.get(addr)
+                anchor = anchors.get(key)
                 if hfv is not None and anchor is not None:
                     down, up = steps_for(hfv)
                     log(f"   last alert at HF {anchor:.3f}: next alert if HF <= {anchor - down:.3f} "
@@ -627,7 +678,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     elif up > 0 and hfv >= anchor + up - 1e-9:
                         step_from = anchor
                 if hfv is not None and anchor is None:
-                    anchors[addr] = hfv  # first reading: steps count from here
+                    anchors[key] = hfv  # first reading: steps count from here
                 if worse or remind or step_from is not None or (recovered and args.recoveries):
                     level_event = worse or (recovered and args.recoveries)
                     text = alert_text(
@@ -637,25 +688,25 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     )
                     log("ALERT " + text)
                     if args.telegram:
-                        friends = notify.get(addr.lower(), [])
+                        friends = notify.get(key, [])
                         if not (friends and args.no_copy):
                             send_telegram(text)  # owner (TELEGRAM_CHAT_ID)
                         for chat in friends:
                             send_telegram(text, chat)
-                    last_sent[addr] = time.time()
+                    last_sent[key] = time.time()
                     if hfv is not None:
-                        anchors[addr] = hfv
-                # Escalation (call / emergency push) for your own wallets only.
-                if channels and hfv is not None and addr.lower() not in notify:
+                        anchors[key] = hfv
+                # Escalation (emergency push) for your own wallets only.
+                if channels and hfv is not None and key not in notify:
                     if hfv > call_below + HYSTERESIS:
-                        last_escal.pop(addr, None)  # left the zone: re-arm
+                        last_escal.pop(key, None)  # left the zone: re-arm
                     elif hfv <= call_below and \
-                            time.time() - last_escal.get(addr, 0) >= call_every * 60:
-                        done = escalate(hfv, args.chain, call_every)
-                        log(f"ESCALATION HF {hfv:.3f}: {', '.join(done) or 'no channel accepted'}")
+                            time.time() - last_escal.get(key, 0) >= call_every * 60:
+                        done = escalate(hfv, chain, call_every)
+                        log(f"ESCALATION HF {hfv:.3f} ({chain}): {', '.join(done) or 'no channel accepted'}")
                         if done:
-                            last_escal[addr] = time.time()
-                last_level[addr] = level
+                            last_escal[key] = time.time()
+                last_level[key] = level
             if args.once:
                 return 0
             time.sleep(args.interval)
