@@ -17,6 +17,9 @@ Environment variables (all optional):
     RPC_URL                  override the public RPC endpoint (recommended:
                              an Alchemy / Infura / QuickNode URL)
     POOL_ADDRESS             override the Aave v3 Pool contract address
+    POSITION_GUARD_LEVELS    alert levels as 5 comma-separated health factors:
+                             liquidation,danger,critical,warning,watch
+                             (default 1.0,1.12,1.25,1.40,1.60)
     TELEGRAM_BOT_TOKEN       enable Telegram alerts (with --telegram)
     TELEGRAM_CHAT_ID         chat that receives alerts
 
@@ -67,14 +70,46 @@ HF_DECIMALS = 10**18
 MAX_UINT256 = 2**256 - 1
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 
-# (upper bound of HF, level name), checked in order; mirrors the README table.
-LEVELS = [
-    (1.00, "liquidation"),
-    (1.15, "critical"),
-    (1.30, "warning"),
-    (1.50, "watch"),
-]
-SEVERITY = {"healthy": 0, "watch": 1, "warning": 2, "critical": 3, "liquidation": 4}
+# Alert levels: (upper bound of HF, inclusive; level name), checked in order.
+#
+# Aave v3 facts these are based on (aave.com/help/borrowing/liquidations and
+# the LiquidationLogic contract): a position becomes liquidatable at HF < 1.0;
+# between 0.95 and 1.0 a liquidator may repay up to 50% of the debt, at or
+# below 0.95 up to 100%, and the borrower also pays a liquidation bonus on the
+# seized collateral.
+#
+# HF falls roughly in proportion to collateral price, so a fall of
+# (1 - 1/HF) in collateral value reaches liquidation (debt held stable):
+#   1.60 -> -37%   1.40 -> -29%   1.25 -> -20%   1.12 -> -11%   1.00 -> 0%
+# The defaults warn early enough to act before a fast market move.
+DEFAULT_BOUNDS = (1.00, 1.12, 1.25, 1.40, 1.60)
+LEVEL_NAMES = ("liquidation", "danger", "critical", "warning", "watch")
+SEVERITY = {"healthy": 0, "watch": 1, "warning": 2, "critical": 3, "danger": 4, "liquidation": 5}
+HYSTERESIS = 0.03  # HF must clear a boundary by this much to count as recovered
+REMIND_FROM = "critical"  # re-send alerts at this severity or worse
+
+
+def load_bounds() -> tuple[float, ...]:
+    raw = os.environ.get("POSITION_GUARD_LEVELS", "").strip()
+    if not raw:
+        return DEFAULT_BOUNDS
+    try:
+        vals = tuple(float(x) for x in raw.split(","))
+    except ValueError:
+        vals = ()
+    if len(vals) != 5 or any(a >= b for a, b in zip(vals, vals[1:])) or vals[0] < 1.0:
+        log("POSITION_GUARD_LEVELS invalid (need 5 ascending numbers, first >= 1.0); using defaults")
+        return DEFAULT_BOUNDS
+    return vals
+
+
+BOUNDS = DEFAULT_BOUNDS  # resolved in main() after env is known
+
+
+def redact(text: str, rpc_url: str) -> str:
+    """Remove the RPC URL (it may embed an API key) from error text."""
+    host = rpc_url.split("//", 1)[-1].split("/", 1)[0]
+    return text.replace(rpc_url, f"<rpc {host}>")
 
 
 class OnChainError(RuntimeError):
@@ -98,10 +133,21 @@ class AccountData:
 def classify(hf: float | None) -> str:
     if hf is None:
         return "healthy"
-    for bound, name in LEVELS:
+    for bound, name in zip(BOUNDS, LEVEL_NAMES):
         if hf <= bound:
             return name
     return "healthy"
+
+
+def effective_level(prev: str | None, hf: float | None) -> str:
+    """Level with hysteresis: gets worse immediately, but only improves once HF
+    clears the boundary by HYSTERESIS. Stops repeated alerts when HF hovers
+    around a boundary."""
+    raw = classify(hf)
+    if prev is None or hf is None or SEVERITY[raw] >= SEVERITY[prev]:
+        return raw
+    bound = BOUNDS[LEVEL_NAMES.index(prev)]  # upper bound of the previous level
+    return raw if hf > bound + HYSTERESIS else prev
 
 
 def _encode_call(address: str) -> str:
@@ -169,9 +215,9 @@ class OnChainAaveClient:
                 resp.raise_for_status()
                 body = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
-            raise OnChainError(f"RPC request failed: {exc}") from exc
+            raise OnChainError(redact(f"RPC request failed: {exc}", self.rpc_url)) from None
         if "error" in body:
-            raise OnChainError(f"RPC error: {body['error']}")
+            raise OnChainError(redact(f"RPC error: {body['error']}", self.rpc_url))
         result = body.get("result")
         if not isinstance(result, str) or result in ("0x", ""):
             raise OnChainError("empty RPC result (wrong chain or pool address?)")
@@ -189,15 +235,18 @@ def alert_text(a: AccountData, previous: str | None = None) -> str:
     if a.health_factor is None:
         return head + " You have no borrows, so there is nothing to liquidate."
     margin = f"~${a.margin_usd:,.0f} of breathing room" if a.margin_usd is not None else ""
+    drop = max(0.0, 1 - 1 / a.health_factor) * 100
+    fall = f" A ~{drop:.0f}% fall in collateral value would reach liquidation." if drop > 0 else ""
     advice = {
         "liquidation": "Liquidators can take your collateral right now. Repay or add collateral immediately.",
-        "critical": "This is liquidation-adjacent. Top up or repay today.",
+        "danger": "Very close to liquidation. Add collateral or repay now.",
+        "critical": "A sharp market move could liquidate you. Top up or repay today.",
         "warning": "Plan a top-up or partial repay soon.",
         "watch": "Keep an eye on it.",
         "healthy": "Nothing to do.",
     }[a.level]
     prev = f" (was {previous})" if previous else ""
-    return f"{head}{prev} Collateral ${a.collateral_usd:,.0f}, debt ${a.debt_usd:,.0f}, {margin}. {advice}"
+    return f"{head}{prev} Collateral ${a.collateral_usd:,.0f}, debt ${a.debt_usd:,.0f}, {margin}.{fall} {advice}"
 
 
 def send_telegram(text: str) -> bool:
@@ -258,8 +307,11 @@ def cmd_watch(args: argparse.Namespace) -> int:
     client = OnChainAaveClient(args.chain)
     addrs = _addresses(args.address)
     last_level: dict[str, str] = {}
+    last_sent: dict[str, float] = {}
     failures: dict[str, int] = {}
-    log(f"watching {len(addrs)} address(es) on {args.chain} every {args.interval}s via {client.rpc_url}")
+    host = client.rpc_url.split("//", 1)[-1].split("/", 1)[0]
+    log(f"watching {len(addrs)} address(es) on {args.chain} every {args.interval}s via {host}")
+    log("levels (HF <=): " + ", ".join(f"{n} {b:.2f}" for n, b in zip(LEVEL_NAMES, BOUNDS)))
     if args.telegram:
         # Startup ping: proves the service is running this command and that
         # Telegram is configured. Deliberately omits the RPC URL (may hold a key).
@@ -282,18 +334,27 @@ def cmd_watch(args: argparse.Namespace) -> int:
                                       f"on {args.chain}: {exc}")
                     continue
                 prev = last_level.get(addr)
+                level = effective_level(prev, data.health_factor)
+                data.level = level
                 hf = "no debt" if data.health_factor is None else f"{data.health_factor:.3f}"
-                log(f"{addr[:8]}… HF={hf} level={data.level}")
-                worse = prev is None and data.level != "healthy" or (
-                    prev is not None and SEVERITY[data.level] > SEVERITY[prev]
+                log(f"{addr[:8]}… HF={hf} level={level}")
+                worse = (prev is None and level != "healthy") or (
+                    prev is not None and SEVERITY[level] > SEVERITY[prev]
                 )
-                recovered = prev is not None and SEVERITY[data.level] < SEVERITY[prev]
-                if worse or (recovered and args.recoveries):
-                    text = alert_text(data, prev)
+                recovered = prev is not None and SEVERITY[level] < SEVERITY[prev]
+                remind = (
+                    args.remind_minutes > 0
+                    and prev == level
+                    and SEVERITY[level] >= SEVERITY[REMIND_FROM]
+                    and time.time() - last_sent.get(addr, 0) >= args.remind_minutes * 60
+                )
+                if worse or remind or (recovered and args.recoveries):
+                    text = alert_text(data, prev if prev != level else None)
                     log("ALERT " + text)
                     if args.telegram:
                         send_telegram(text)
-                last_level[addr] = data.level
+                    last_sent[addr] = time.time()
+                last_level[addr] = level
             if args.once:
                 return 0
             time.sleep(args.interval)
@@ -318,8 +379,13 @@ def main(argv: list[str] | None = None) -> int:
             sp.add_argument("--telegram", action="store_true")
             sp.add_argument("--recoveries", action="store_true", help="also alert on improvement")
             sp.add_argument("--once", action="store_true", help="single pass (for cron)")
+            sp.add_argument("--remind-minutes", type=int, default=60,
+                            help="re-send the alert this often while at critical or worse "
+                                 "(0 = never; default 60)")
             sp.set_defaults(func=cmd_watch)
     args = p.parse_args(argv)
+    global BOUNDS
+    BOUNDS = load_bounds()
     return args.func(args)
 
 
