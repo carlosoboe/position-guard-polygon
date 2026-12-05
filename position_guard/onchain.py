@@ -21,7 +21,19 @@ Environment variables (all optional):
                              liquidation,danger,critical,warning,watch
                              (default 1.0,1.12,1.25,1.40,1.60)
     TELEGRAM_BOT_TOKEN       enable Telegram alerts (with --telegram)
-    TELEGRAM_CHAT_ID         chat that receives alerts
+    TELEGRAM_CHAT_ID         chat that receives alerts (the owner)
+    POSITION_GUARD_STEP_DOWN alert whenever HF falls this much since the last alert
+    POSITION_GUARD_STEP_UP   alert whenever HF rises this much since the last alert
+                             (0 disables). Unset = zone defaults, tighter near
+                             liquidation: HF>1.40 -0.03/+0.10, 1.25-1.40 -0.02/+0.05,
+                             below 1.25 -0.01/+0.03
+    POSITION_GUARD_STEP_ZONES  your own zones, "upper:down/up" comma-separated, last
+                             one "max", e.g.
+                             "1.2:0.01/0.01,1.5:0.03/0.05,2:0.05/0.10,3:0.25/0.25,max:0.30/0.30"
+                             (a zone applies when HF <= its upper bound)
+    POSITION_GUARD_NOTIFY    extra recipients, "0xADDR=CHATID,0xADDR2=CHATID2":
+                             alerts for that address also go to that chat
+                             (same as repeating --notify ADDR=CHATID)
 
 Only depends on ``httpx`` (already a dependency of position-guard).
 Not financial advice. Always confirm against app.aave.com before acting.
@@ -104,6 +116,58 @@ def load_bounds() -> tuple[float, ...]:
 
 
 BOUNDS = DEFAULT_BOUNDS  # resolved in main() after env is known
+
+# HF step alerts: (HF at or below, (step down, step up)); the last row is the catch-all.
+STEP_ZONES = ((1.25, (0.01, 0.03)), (1.40, (0.02, 0.05)), (float("inf"), (0.03, 0.10)))
+
+
+def _env_float(name: str) -> float | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        v = float(raw)
+        if v < 0:
+            raise ValueError
+        return v
+    except ValueError:
+        log(f"{name} invalid ({raw!r}); using zone default")
+        return None
+
+
+def load_step_zones() -> tuple:
+    raw = os.environ.get("POSITION_GUARD_STEP_ZONES", "").strip()
+    if not raw:
+        return STEP_ZONES
+    try:
+        zones = []
+        for item in raw.split(","):
+            bound_s, _, steps = item.strip().partition(":")
+            down_s, _, up_s = steps.partition("/")
+            bound = float("inf") if bound_s.strip().lower() in ("max", "inf") else float(bound_s)
+            zones.append((bound, (float(down_s), float(up_s))))
+        ok = (
+            zones
+            and zones[-1][0] == float("inf")
+            and all(a[0] < b[0] for a, b in zip(zones, zones[1:]))
+            and all(d >= 0 and u >= 0 for _, (d, u) in zones)
+        )
+        if not ok:
+            raise ValueError
+        return tuple(zones)
+    except ValueError:
+        log("POSITION_GUARD_STEP_ZONES invalid (use upper:down/up,... ending in max:down/up); using defaults")
+        return STEP_ZONES
+
+
+ACTIVE_ZONES = STEP_ZONES  # resolved in main()
+
+
+def steps_for(hf: float) -> tuple[float, float]:
+    """(step_down, step_up) for the current HF; env vars override the zones."""
+    down, up = next(v for bound, v in ACTIVE_ZONES if hf <= bound)
+    d, u = _env_float("POSITION_GUARD_STEP_DOWN"), _env_float("POSITION_GUARD_STEP_UP")
+    return (down if d is None else d), (up if u is None else u)
 
 
 def redact(text: str, rpc_url: str) -> str:
@@ -229,7 +293,7 @@ class OnChainAaveClient:
 # ---------------------------------------------------------------------------
 
 
-def alert_text(a: AccountData, previous: str | None = None) -> str:
+def alert_text(a: AccountData, previous: str | None = None, prev_hf: float | None = None) -> str:
     hf = "no debt" if a.health_factor is None else f"{a.health_factor:.2f}"
     head = f"[{a.level.upper()}] Aave v3 on {a.chain} ({a.address[:6]}…{a.address[-4:]}): HF {hf}."
     if a.health_factor is None:
@@ -246,12 +310,15 @@ def alert_text(a: AccountData, previous: str | None = None) -> str:
         "healthy": "Nothing to do.",
     }[a.level]
     prev = f" (was {previous})" if previous else ""
+    if prev_hf is not None and a.health_factor is not None:
+        arrow = "▼ fell" if a.health_factor < prev_hf else "▲ rose"
+        prev = f" {arrow} from {prev_hf:.2f}."
     return f"{head}{prev} Collateral ${a.collateral_usd:,.0f}, debt ${a.debt_usd:,.0f}, {margin}.{fall} {advice}"
 
 
-def send_telegram(text: str) -> bool:
+def send_telegram(text: str, chat_id: str | None = None) -> bool:
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    chat_id = chat_id or os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
         log("telegram: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set, skipping")
         return False
@@ -286,6 +353,22 @@ def _addresses(arg: list[str] | None) -> list[str]:
     return out
 
 
+def parse_notify(items: list[str] | None) -> dict[str, list[str]]:
+    """Parse ADDR=CHATID entries (CLI flags + POSITION_GUARD_NOTIFY env)."""
+    raw = list(items or [])
+    raw += [x for x in os.environ.get("POSITION_GUARD_NOTIFY", "").split(",") if x.strip()]
+    out: dict[str, list[str]] = {}
+    for item in raw:
+        addr, sep, chat = item.strip().partition("=")
+        addr, chat = addr.strip(), chat.strip()
+        if not sep or not ADDRESS_RE.match(addr) or not re.fullmatch(r"-?\d+", chat):
+            raise SystemExit(f"error: bad --notify value {item!r} (use 0xADDRESS=CHAT_ID)")
+        chats = out.setdefault(addr.lower(), [])
+        if chat not in chats:
+            chats.append(chat)
+    return out
+
+
 def cmd_check(args: argparse.Namespace) -> int:
     client = OnChainAaveClient(args.chain)
     rc = 0
@@ -305,12 +388,30 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 def cmd_watch(args: argparse.Namespace) -> int:
     client = OnChainAaveClient(args.chain)
-    addrs = _addresses(args.address)
+    notify = parse_notify(args.notify)
+    addrs: list[str] = []
+    seen: set[str] = set()
+    sources = list(args.address or [])
+    if not sources and not notify:
+        sources = [os.environ.get("POSITION_GUARD_ADDRESS", "")]
+    for a in _addresses(sources) if sources else []:
+        if a.lower() not in seen:
+            seen.add(a.lower())
+            addrs.append(a)
+    for a in notify:  # watch every address that has a recipient, even if not in --address
+        if a not in seen:
+            seen.add(a)
+            addrs.append(a)
+    if not addrs:
+        raise SystemExit("error: provide --address / --notify or set POSITION_GUARD_ADDRESS")
     last_level: dict[str, str] = {}
     last_sent: dict[str, float] = {}
+    anchors: dict[str, float] = {}
     failures: dict[str, int] = {}
     host = client.rpc_url.split("//", 1)[-1].split("/", 1)[0]
     log(f"watching {len(addrs)} address(es) on {args.chain} every {args.interval}s via {host}")
+    log("step zones (HF <= : down/up): " + ", ".join(
+        f"{'max' if b == float('inf') else b}: {d}/{u}" for b, (d, u) in ACTIVE_ZONES))
     log("levels (HF <=): " + ", ".join(f"{n} {b:.2f}" for n, b in zip(LEVEL_NAMES, BOUNDS)))
     if args.telegram:
         # Startup ping: proves the service is running this command and that
@@ -336,7 +437,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 prev = last_level.get(addr)
                 level = effective_level(prev, data.health_factor)
                 data.level = level
-                hf = "no debt" if data.health_factor is None else f"{data.health_factor:.3f}"
+                hfv = data.health_factor
+                hf = "no debt" if hfv is None else f"{hfv:.3f}"
                 log(f"{addr[:8]}… HF={hf} level={level}")
                 worse = (prev is None and level != "healthy") or (
                     prev is not None and SEVERITY[level] > SEVERITY[prev]
@@ -348,12 +450,34 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     and SEVERITY[level] >= SEVERITY[REMIND_FROM]
                     and time.time() - last_sent.get(addr, 0) >= args.remind_minutes * 60
                 )
-                if worse or remind or (recovered and args.recoveries):
-                    text = alert_text(data, prev if prev != level else None)
+                # HF step alerts, measured from the HF at the last alert (anchor).
+                step_from = None
+                anchor = anchors.get(addr)
+                if hfv is not None and anchor is not None:
+                    down, up = steps_for(hfv)
+                    if down > 0 and hfv <= anchor - down + 1e-9:
+                        step_from = anchor
+                    elif up > 0 and hfv >= anchor + up - 1e-9:
+                        step_from = anchor
+                if hfv is not None and anchor is None:
+                    anchors[addr] = hfv  # first reading: steps count from here
+                if worse or remind or step_from is not None or (recovered and args.recoveries):
+                    level_event = worse or (recovered and args.recoveries)
+                    text = alert_text(
+                        data,
+                        prev if (prev != level and level_event) else None,
+                        step_from if not level_event else None,
+                    )
                     log("ALERT " + text)
                     if args.telegram:
-                        send_telegram(text)
+                        friends = notify.get(addr.lower(), [])
+                        if not (friends and args.no_copy):
+                            send_telegram(text)  # owner (TELEGRAM_CHAT_ID)
+                        for chat in friends:
+                            send_telegram(text, chat)
                     last_sent[addr] = time.time()
+                    if hfv is not None:
+                        anchors[addr] = hfv
                 last_level[addr] = level
             if args.once:
                 return 0
@@ -377,6 +501,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             sp.add_argument("--interval", type=int, default=300, help="seconds between polls")
             sp.add_argument("--telegram", action="store_true")
+            sp.add_argument("--notify", action="append", metavar="ADDR=CHAT_ID",
+                            help="also send alerts for ADDR to this Telegram chat "
+                                 "(repeatable; the address is watched automatically)")
+            sp.add_argument("--no-copy", action="store_true",
+                            help="alerts for addresses given with --notify go ONLY to that "
+                                 "chat, not to you")
             sp.add_argument("--recoveries", action="store_true", help="also alert on improvement")
             sp.add_argument("--once", action="store_true", help="single pass (for cron)")
             sp.add_argument("--remind-minutes", type=int, default=60,
@@ -384,8 +514,9 @@ def main(argv: list[str] | None = None) -> int:
                                  "(0 = never; default 60)")
             sp.set_defaults(func=cmd_watch)
     args = p.parse_args(argv)
-    global BOUNDS
+    global BOUNDS, ACTIVE_ZONES
     BOUNDS = load_bounds()
+    ACTIVE_ZONES = load_step_zones()
     return args.func(args)
 
 
