@@ -41,6 +41,9 @@ Environment variables (all optional):
     POSITION_GUARD_CALL_EVERY_MINUTES  repeat while still below (default 30)
     PUSHOVER_TOKEN, PUSHOVER_USER   Pushover emergency alert: loud, bypasses the
                              silent switch / Focus, repeats until you acknowledge it
+    POSITION_GUARD_REF_ASSET   reference asset for the liquidation price shown in your
+                             alerts: CoinGecko id (default "bitcoin"; "none" = off)
+    POSITION_GUARD_REF_LABEL   label for it (default BTC)
     POSITION_GUARD_NOTIFY    extra recipients, "0xADDR=CHATID,0xADDR2=CHATID2":
                              alerts for that address also go to that chat
                              (same as repeating --notify ADDR=CHATID)
@@ -52,6 +55,7 @@ Not financial advice. Always confirm against app.aave.com before acting.
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import os
 import re
@@ -312,43 +316,131 @@ class OnChainAaveClient:
 # ---------------------------------------------------------------------------
 
 
-def alert_text(a: AccountData, previous: str | None = None, prev_hf: float | None = None) -> str:
+ADVICE = {
+    "liquidation": "Liquidators can take your collateral right now. Repay or add collateral immediately.",
+    "danger": "Very close to liquidation. Add collateral or repay now.",
+    "critical": "A sharp market move could liquidate you. Top up or repay today.",
+    "warning": "Plan a top-up or partial repay soon.",
+    "watch": "Keep an eye on it.",
+    "healthy": "Nothing to do.",
+}
+LEVEL_EMOJI = {"healthy": "🟢", "watch": "🔵", "warning": "🟡", "critical": "🟠",
+               "danger": "🔴", "liquidation": "🚨"}
+
+COINGECKO_PRICE_URL = "https://api.coingecko.com/api/v3/simple/price"
+_REF_CACHE: dict = {"key": "", "ts": 0.0, "price": None}
+
+
+def reference_price() -> tuple[str, float] | None:
+    """(label, USD price) of the reference asset (default BTC), cached 60 s.
+    None when disabled or when CoinGecko cannot be reached."""
+    cg = os.environ.get("POSITION_GUARD_REF_ASSET", "bitcoin").strip().lower()
+    if cg in ("", "none", "off"):
+        return None
+    label = os.environ.get("POSITION_GUARD_REF_LABEL", "").strip() or (
+        "BTC" if cg == "bitcoin" else cg.upper())
+    now = time.time()
+    if _REF_CACHE["key"] == cg and _REF_CACHE["price"] and now - _REF_CACHE["ts"] < 60:
+        return label, _REF_CACHE["price"]
+    try:
+        r = httpx.get(COINGECKO_PRICE_URL, params={"ids": cg, "vs_currencies": "usd"}, timeout=8.0)
+        r.raise_for_status()
+        price = float(r.json()[cg]["usd"])
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        log("reference price unavailable (CoinGecko); alert sent without it")
+        return None
+    _REF_CACHE.update(key=cg, ts=now, price=price)
+    return label, price
+
+
+def _short(addr: str) -> str:
+    return f"{addr[:6]}…{addr[-4:]}"
+
+
+def alert_text(a: AccountData, previous: str | None = None, prev_hf: float | None = None,
+               ref: tuple[str, float] | None = None) -> str:
+    """One-line plain text (logs, CLI)."""
     hf = "no debt" if a.health_factor is None else f"{a.health_factor:.2f}"
-    head = f"[{a.level.upper()}] Aave v3 on {a.chain} ({a.address[:6]}…{a.address[-4:]}): HF {hf}."
+    head = f"[{a.level.upper()}] Aave v3 on {a.chain} ({_short(a.address)}): HF {hf}."
     if a.health_factor is None:
         return head + " You have no borrows, so there is nothing to liquidate."
-    margin = f"~${a.margin_usd:,.0f} of breathing room" if a.margin_usd is not None else ""
+    margin = (f"~${a.margin_usd:,.0f} of breathing room"
+              if a.margin_usd is not None and a.margin_usd > 0 else "no breathing room left")
     drop = max(0.0, 1 - 1 / a.health_factor) * 100
     fall = f" A ~{drop:.0f}% fall in collateral value would reach liquidation." if drop > 0 else ""
-    advice = {
-        "liquidation": "Liquidators can take your collateral right now. Repay or add collateral immediately.",
-        "danger": "Very close to liquidation. Add collateral or repay now.",
-        "critical": "A sharp market move could liquidate you. Top up or repay today.",
-        "warning": "Plan a top-up or partial repay soon.",
-        "watch": "Keep an eye on it.",
-        "healthy": "Nothing to do.",
-    }[a.level]
+    if ref and a.health_factor > 1:
+        fall += f" {ref[0]} now ${ref[1]:,.0f}; liquidation at ~${ref[1] / a.health_factor:,.0f}."
     prev = f" (was {previous})" if previous else ""
-    if prev_hf is not None and a.health_factor is not None:
+    if prev_hf is not None:
         arrow = "▼ fell" if a.health_factor < prev_hf else "▲ rose"
         prev = f" {arrow} from {prev_hf:.2f}."
-    return f"{head}{prev} Collateral ${a.collateral_usd:,.0f}, debt ${a.debt_usd:,.0f}, {margin}.{fall} {advice}"
+    return (f"{head}{prev} Collateral ${a.collateral_usd:,.0f}, debt ${a.debt_usd:,.0f}, "
+            f"{margin}.{fall} {ADVICE[a.level]}")
 
 
-def send_telegram(text: str, chat_id: str | None = None) -> bool:
+def format_html(a: AccountData, previous: str | None = None, prev_hf: float | None = None,
+                ref: tuple[str, float] | None = None) -> str:
+    """Telegram message (HTML parse mode): level colour, line breaks, bold values."""
+    e = html.escape
+    emoji = LEVEL_EMOJI.get(a.level, "⚪")
+    was = f" <i>(was {e(previous)})</i>" if previous else ""
+    lines = [
+        f"{emoji} <b>{e(a.level.upper())}</b>{was} · Aave v3 · {e(a.chain)}",
+        f"👛 <code>{_short(a.address)}</code>",
+        "",
+    ]
+    if a.health_factor is None:
+        lines += [
+            "✅ No borrows: nothing to liquidate",
+            f"💰 Collateral <b>${a.collateral_usd:,.0f}</b>",
+        ]
+        return "\n".join(lines)
+    hf = a.health_factor
+    change = ""
+    if prev_hf is not None:
+        change = f"   {'▼ fell' if hf < prev_hf else '▲ rose'} from {prev_hf:.2f}"
+    lines.append(f"❤️ Health factor <b>{hf:.2f}</b>{change}")
+    lines.append(f"💰 Collateral <b>${a.collateral_usd:,.0f}</b>")
+    lines.append(f"🏦 Debt <b>${a.debt_usd:,.0f}</b>")
+    if a.margin_usd is not None and a.margin_usd > 0:
+        lines.append(f"🛟 Room left <b>~${a.margin_usd:,.0f}</b>")
+    lines.append("")
+    if hf <= 1:
+        lines.append("🚨 <b>Liquidatable right now</b>")
+    else:
+        drop = (1 - 1 / hf) * 100
+        lines.append(f"📉 Liquidation if collateral falls <b>~{drop:.0f}%</b>")
+        if ref:
+            label, price = ref
+            icon = "₿" if label.upper() == "BTC" else "🪙"
+            lines.append(f"{icon} {e(label)} now <b>${price:,.0f}</b> → liquidated at ≈ "
+                         f"<b>${price / hf:,.0f}</b>")
+            lines.append(f"<i>assumes all your collateral moves like {e(label)}; debt stable</i>")
+    lines += ["", f"💬 {ADVICE[a.level]}"]
+    return "\n".join(lines)
+
+
+def send_telegram(text: str, chat_id: str | None = None, as_html: bool = False) -> bool:
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat_id = chat_id or os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
         log("telegram: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set, skipping")
         return False
+    payload: dict = {"chat_id": chat_id, "text": text}
+    if as_html:
+        payload["parse_mode"] = "HTML"
+        payload["disable_web_page_preview"] = True
     try:
-        r = httpx.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat_id, "text": text},
-            timeout=15.0,
-        )
+        r = httpx.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                       json=payload, timeout=15.0)
         r.raise_for_status()
         return True
+    except httpx.HTTPStatusError as exc:
+        if as_html and exc.response.status_code == 400:
+            # Telegram rejected the formatting: resend as plain text so the alert is never lost.
+            return send_telegram(html.unescape(re.sub(r"<[^>]+>", "", text)), chat_id)
+        log(f"telegram: send failed (HTTP {exc.response.status_code})")
+        return False
     except httpx.HTTPError as exc:
         # Do not print the URL: it contains the bot token.
         log(f"telegram: send failed ({type(exc).__name__})")
@@ -381,9 +473,11 @@ def build_allowed(targets: list[tuple[str, str]], notify: dict[str, list[str]],
     return allowed
 
 
-def handle_update(upd: dict, allowed: dict[str, list[str]], get_client, reply) -> None:
+def handle_update(upd: dict, allowed: dict[str, list[str]], get_client, reply,
+                  own: set[str] | None = None) -> None:
     """Answer one Telegram update. get_client(chain) -> OnChainAaveClient;
-    reply(chat_id, text) sends the answer."""
+    reply(chat_id, text, as_html=False) sends the answer. `own` = 'addr@chain'
+    specs that are yours (they get the BTC reference price); None = all."""
     msg = upd.get("message") or {}
     text = (msg.get("text") or "").strip()
     chat = str((msg.get("chat") or {}).get("id", ""))
@@ -398,18 +492,27 @@ def handle_update(upd: dict, allowed: dict[str, list[str]], get_client, reply) -
         reply(chat, HELP_TEXT)
     elif cmd in ("/health", "/salud", "/status"):
         parts = []
+        ref = None
+        ref_done = False
         for spec in allowed[chat]:
             addr, _, chain = spec.partition("@")
             try:
-                parts.append(alert_text(get_client(chain).get_account(addr)))
+                data = get_client(chain).get_account(addr)
             except OnChainError as exc:
-                parts.append(f"{addr[:6]}…{addr[-4:]} ({chain}): could not read ({exc})")
-        reply(chat, "\n\n".join(parts) or "No wallets are configured for this chat.")
+                parts.append(f"⚠️ <code>{_short(addr)}</code> ({html.escape(chain)}): "
+                             f"could not read — {html.escape(str(exc))}")
+                continue
+            use_ref = own is None or spec in own
+            if use_ref and not ref_done:
+                ref, ref_done = reference_price(), True
+            parts.append(format_html(data, ref=ref if use_ref else None))
+        reply(chat, "\n\n".join(parts) or "No wallets are configured for this chat.", True)
     else:
         reply(chat, "Unknown command.\n" + HELP_TEXT)
 
 
-def command_loop(allowed: dict[str, list[str]], get_client, stop: threading.Event) -> None:
+def command_loop(allowed: dict[str, list[str]], get_client, stop: threading.Event,
+                 own: set[str] | None = None) -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     base = f"https://api.telegram.org/bot{token}"
     try:
@@ -438,7 +541,8 @@ def command_loop(allowed: dict[str, list[str]], get_client, stop: threading.Even
             r.raise_for_status()
             for upd in r.json().get("result", []):
                 offset = upd["update_id"] + 1
-                handle_update(upd, allowed, get_client, lambda c, t: send_telegram(t, c))
+                handle_update(upd, allowed, get_client,
+                              lambda c, t, h=False: send_telegram(t, c, h), own)
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             # Never print the exception text: it contains the bot token in the URL.
             log(f"bot commands: poll failed ({type(exc).__name__})")
@@ -560,6 +664,7 @@ def make_client_factory(default_chain: str):
 
 def cmd_check(args: argparse.Namespace) -> int:
     get_client = make_client_factory(args.chain)
+    ref = None if args.json_out else reference_price()
     rc = 0
     for spec in _addresses(args.address):
         addr, chain = split_spec(spec, args.chain)
@@ -572,7 +677,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         if args.json_out:
             print(json.dumps(asdict(data), indent=2))
         else:
-            print(alert_text(data))
+            print(alert_text(data, ref=ref))
     return rc
 
 
@@ -608,7 +713,8 @@ def cmd_watch(args: argparse.Namespace) -> int:
     if args.telegram and not args.once and not args.no_commands \
             and os.environ.get("TELEGRAM_BOT_TOKEN"):
         allowed = build_allowed(targets, notify, args.no_copy)
-        threading.Thread(target=command_loop, args=(allowed, get_client, stop_event),
+        own = {f"{a}@{c}" for a, c in targets if target_key(a, c) not in notify}
+        threading.Thread(target=command_loop, args=(allowed, get_client, stop_event, own),
                          daemon=True).start()
     last_level: dict[str, str] = {}
     last_sent: dict[str, float] = {}
@@ -689,10 +795,19 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     log("ALERT " + text)
                     if args.telegram:
                         friends = notify.get(key, [])
+                        # BTC reference price only for your own wallets (a friend's
+                        # collateral may not be BTC).
+                        ref = reference_price() if key not in notify else None
+                        msg = format_html(
+                            data,
+                            prev if (prev != level and level_event) else None,
+                            step_from if not level_event else None,
+                            ref,
+                        )
                         if not (friends and args.no_copy):
-                            send_telegram(text)  # owner (TELEGRAM_CHAT_ID)
+                            send_telegram(msg, as_html=True)  # owner (TELEGRAM_CHAT_ID)
                         for chat in friends:
-                            send_telegram(text, chat)
+                            send_telegram(msg, chat, True)
                     last_sent[key] = time.time()
                     if hfv is not None:
                         anchors[key] = hfv
