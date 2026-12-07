@@ -23,7 +23,9 @@ Environment variables (all optional):
                              liquidation,danger,critical,warning,watch
                              (default 1.0,1.12,1.25,1.40,1.60)
     TELEGRAM_BOT_TOKEN       enable Telegram alerts (with --telegram)
-    TELEGRAM_CHAT_ID         chat that receives alerts (the owner)
+    TELEGRAM_CHAT_ID         chat that receives alerts (the owner). The name
+                             YOUR_PRIVATE_TELEGRAM_CHAT_ID is accepted too: set
+                             only one of them
     POSITION_GUARD_STEP_DOWN alert whenever HF falls this much since the last alert
     POSITION_GUARD_STEP_UP   alert whenever HF rises this much since the last alert
                              (0 disables). Unset = zone defaults, tighter near
@@ -41,6 +43,10 @@ Environment variables (all optional):
     POSITION_GUARD_CALL_EVERY_MINUTES  repeat while still below (default 30)
     PUSHOVER_TOKEN, PUSHOVER_USER   Pushover emergency alert: loud, bypasses the
                              silent switch / Focus, repeats until you acknowledge it
+    POSITION_GUARD_STATE_FILE  where the last alert of each wallet is saved so it
+                             survives restarts (default /data/position_guard_state.json
+                             when /data exists, else ./position_guard_state.json;
+                             "none" = keep in memory only). Mount a volume on /data.
     POSITION_GUARD_REF_ASSET   reference asset for the liquidation price shown in your
                              alerts: CoinGecko id (default "bitcoin"; "none" = off)
     POSITION_GUARD_REF_LABEL   label for it (default BTC)
@@ -316,6 +322,84 @@ class OnChainAaveClient:
 # ---------------------------------------------------------------------------
 
 
+class State:
+    """Last alert of each wallet (HF, level, time), saved to a JSON file so a restart or
+    redeploy does not forget the reference. Thread-safe; manual /health never writes here."""
+
+    def __init__(self, path: str | None) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+        self.data: dict[str, dict] = {}
+        self._warned = False
+        self.loaded = 0
+        if path:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict):
+                    self.data = {k: v for k, v in raw.items() if isinstance(v, dict)}
+                    self.loaded = len(self.data)
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as exc:
+                log(f"state: could not read {path} ({type(exc).__name__}); starting empty")
+
+    def get(self, key: str) -> dict:
+        with self.lock:
+            return dict(self.data.get(key, {}))
+
+    def update(self, key: str, **fields) -> None:
+        with self.lock:
+            self.data.setdefault(key, {}).update(fields)
+            self._save()
+
+    def _save(self) -> None:
+        if not self.path:
+            return
+        try:
+            d = os.path.dirname(self.path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.data, fh, indent=1)
+            os.replace(tmp, self.path)
+        except OSError as exc:
+            if not self._warned:
+                log(f"state: cannot write {self.path} ({type(exc).__name__}); "
+                    "last-alert memory will be lost on restart")
+                self._warned = True
+
+
+def state_path() -> str | None:
+    raw = os.environ.get("POSITION_GUARD_STATE_FILE", "").strip()
+    if raw.lower() in ("none", "off"):
+        return None
+    if raw:
+        return raw
+    return "/data/position_guard_state.json" if os.path.isdir("/data") else "position_guard_state.json"
+
+
+def _ago(ts: float) -> str:
+    sec = max(0, int(time.time() - ts))
+    if sec < 90:
+        return "just now"
+    if sec < 5400:
+        return f"{round(sec / 60)} min ago"
+    if sec < 172800:
+        return f"{sec / 3600:.1f} h ago"
+    return f"{sec / 86400:.0f} d ago"
+
+
+def step_pair(anchor: float, hf: float) -> tuple[float, float]:
+    """(down, up) steps. The tighter of the zone of the last alert and the zone of the
+    current HF wins, so a threshold never silently becomes wider because HF moved
+    into a looser zone."""
+    d1, u1 = steps_for(anchor)
+    d2, u2 = steps_for(hf)
+    return min(d1, d2), min(u1, u2)
+
+
 ADVICE = {
     "liquidation": "Liquidators can take your collateral right now. Repay or add collateral immediately.",
     "danger": "Very close to liquidation. Add collateral or repay now.",
@@ -379,12 +463,17 @@ def alert_text(a: AccountData, previous: str | None = None, prev_hf: float | Non
 
 
 def format_html(a: AccountData, previous: str | None = None, prev_hf: float | None = None,
-                ref: tuple[str, float] | None = None) -> str:
-    """Telegram message (HTML parse mode): level colour, line breaks, bold values."""
+                ref: tuple[str, float] | None = None, manual: bool = False,
+                last_alert: dict | None = None) -> str:
+    """Telegram message (HTML parse mode): level colour, line breaks, bold values.
+    manual=True marks a /health reply (it never changes the alert reference)."""
     e = html.escape
     emoji = LEVEL_EMOJI.get(a.level, "⚪")
     was = f" <i>(was {e(previous)})</i>" if previous else ""
-    lines = [
+    lines = []
+    if manual:
+        lines.append("📋 <i>Manual check (does not affect alerts)</i>")
+    lines += [
         f"{emoji} <b>{e(a.level.upper())}</b>{was} · Aave v3 · {e(a.chain)}",
         f"👛 <code>{_short(a.address)}</code>",
         "",
@@ -416,15 +505,23 @@ def format_html(a: AccountData, previous: str | None = None, prev_hf: float | No
             lines.append(f"{icon} {e(label)} now <b>${price:,.0f}</b> → liquidated at ≈ "
                          f"<b>${price / hf:,.0f}</b>")
             lines.append(f"<i>assumes all your collateral moves like {e(label)}; debt stable</i>")
+    if last_alert and isinstance(last_alert.get("anchor"), (int, float)):
+        when = f" · {_ago(last_alert['ts'])}" if isinstance(last_alert.get("ts"), (int, float)) else ""
+        lines += ["", f"🔔 Last alert sent at HF <b>{last_alert['anchor']:.2f}</b>{when}"]
     lines += ["", f"💬 {ADVICE[a.level]}"]
     return "\n".join(lines)
 
 
+def owner_chat_id() -> str:
+    """Your own chat ID: TELEGRAM_CHAT_ID, or YOUR_PRIVATE_TELEGRAM_CHAT_ID as an alias."""
+    return (os.environ.get("TELEGRAM_CHAT_ID") or os.environ.get("YOUR_PRIVATE_TELEGRAM_CHAT_ID") or "").strip()
+
+
 def send_telegram(text: str, chat_id: str | None = None, as_html: bool = False) -> bool:
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = chat_id or os.environ.get("TELEGRAM_CHAT_ID")
+    chat_id = chat_id or owner_chat_id()
     if not token or not chat_id:
-        log("telegram: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set, skipping")
+        log("telegram: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID (or YOUR_PRIVATE_TELEGRAM_CHAT_ID) not set, skipping")
         return False
     payload: dict = {"chat_id": chat_id, "text": text}
     if as_html:
@@ -462,7 +559,7 @@ def build_allowed(targets: list[tuple[str, str]], notify: dict[str, list[str]],
                   no_copy: bool) -> dict[str, list[str]]:
     """chat_id -> list of 'addr@chain' that chat may query."""
     allowed: dict[str, list[str]] = {}
-    owner = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    owner = owner_chat_id()
     if owner:
         allowed[owner] = [f"{a}@{c}" for a, c in targets if not (no_copy and target_key(a, c) in notify)]
     for addr, chain in targets:
@@ -474,7 +571,7 @@ def build_allowed(targets: list[tuple[str, str]], notify: dict[str, list[str]],
 
 
 def handle_update(upd: dict, allowed: dict[str, list[str]], get_client, reply,
-                  own: set[str] | None = None) -> None:
+                  own: set[str] | None = None, state: "State | None" = None) -> None:
     """Answer one Telegram update. get_client(chain) -> OnChainAaveClient;
     reply(chat_id, text, as_html=False) sends the answer. `own` = 'addr@chain'
     specs that are yours (they get the BTC reference price); None = all."""
@@ -505,14 +602,16 @@ def handle_update(upd: dict, allowed: dict[str, list[str]], get_client, reply,
             use_ref = own is None or spec in own
             if use_ref and not ref_done:
                 ref, ref_done = reference_price(), True
-            parts.append(format_html(data, ref=ref if use_ref else None))
+            last = state.get(target_key(addr, chain)) if state else None
+            parts.append(format_html(data, ref=ref if use_ref else None, manual=True,
+                                     last_alert=last))  # read-only: /health never saves state
         reply(chat, "\n\n".join(parts) or "No wallets are configured for this chat.", True)
     else:
         reply(chat, "Unknown command.\n" + HELP_TEXT)
 
 
 def command_loop(allowed: dict[str, list[str]], get_client, stop: threading.Event,
-                 own: set[str] | None = None) -> None:
+                 own: set[str] | None = None, state: "State | None" = None) -> None:
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
     base = f"https://api.telegram.org/bot{token}"
     try:
@@ -542,7 +641,7 @@ def command_loop(allowed: dict[str, list[str]], get_client, stop: threading.Even
             for upd in r.json().get("result", []):
                 offset = upd["update_id"] + 1
                 handle_update(upd, allowed, get_client,
-                              lambda c, t, h=False: send_telegram(t, c, h), own)
+                              lambda c, t, h=False: send_telegram(t, c, h), own, state)
         except (httpx.HTTPError, ValueError, KeyError) as exc:
             # Never print the exception text: it contains the bot token in the URL.
             log(f"bot commands: poll failed ({type(exc).__name__})")
@@ -709,17 +808,29 @@ def cmd_watch(args: argparse.Namespace) -> int:
             f"repeating every {call_every:g} min (your own wallets only)")
     else:
         log("escalation: not configured (no emergency push)")
+    state = State(state_path())
     stop_event = threading.Event()
     if args.telegram and not args.once and not args.no_commands \
             and os.environ.get("TELEGRAM_BOT_TOKEN"):
         allowed = build_allowed(targets, notify, args.no_copy)
         own = {f"{a}@{c}" for a, c in targets if target_key(a, c) not in notify}
-        threading.Thread(target=command_loop, args=(allowed, get_client, stop_event, own),
+        threading.Thread(target=command_loop, args=(allowed, get_client, stop_event, own, state),
                          daemon=True).start()
     last_level: dict[str, str] = {}
     last_sent: dict[str, float] = {}
     anchors: dict[str, float] = {}
     failures: dict[str, int] = {}
+    restored = 0
+    for addr0, chain0 in targets:  # restore the last alert of each wallet
+        k0 = target_key(addr0, chain0)
+        st = state.get(k0)
+        if isinstance(st.get("anchor"), (int, float)):
+            anchors[k0] = float(st["anchor"])
+            restored += 1
+        if st.get("level") in SEVERITY:
+            last_level[k0] = st["level"]
+        if isinstance(st.get("ts"), (int, float)):
+            last_sent[k0] = float(st["ts"])
     per_chain: dict[str, int] = {}
     for _, c in targets:
         per_chain[c] = per_chain.get(c, 0) + 1
@@ -734,12 +845,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
             f"down={os.environ.get('POSITION_GUARD_STEP_DOWN') or 'zone'}, "
             f"up={os.environ.get('POSITION_GUARD_STEP_UP') or 'zone'}")
     log("levels (HF <=): " + ", ".join(f"{n} {b:.2f}" for n, b in zip(LEVEL_NAMES, BOUNDS)))
+    log(f"state: {state.path or 'memory only'}; restored the last alert of {restored} "
+        f"of {len(targets)} wallet(s)")
     if args.telegram:
         # Startup ping: proves the service is running this command and that
         # Telegram is configured. Deliberately omits the RPC URL (may hold a key).
         send_telegram(
             f"position-guard started: watching {summary}, every {args.interval}s. "
-            "You will be alerted when the health level gets worse."
+            f"Last-alert memory restored for {restored} of {len(targets)} wallet(s)"
+            + ("" if state.path else " (memory only: lost on restart)") + "."
         )
     try:
         while True:
@@ -772,19 +886,19 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     and SEVERITY[level] >= SEVERITY[REMIND_FROM]
                     and time.time() - last_sent.get(key, 0) >= args.remind_minutes * 60
                 )
-                # HF step alerts, measured from the HF at the last alert (anchor).
+                # HF step alerts, measured from the HF at the last alert sent to Telegram.
                 step_from = None
                 anchor = anchors.get(key)
                 if hfv is not None and anchor is not None:
-                    down, up = steps_for(hfv)
+                    down, up = step_pair(anchor, hfv)
                     log(f"   last alert at HF {anchor:.3f}: next alert if HF <= {anchor - down:.3f} "
                         f"(step -{down}) or >= {anchor + up:.3f} (step +{up})")
                     if down > 0 and hfv <= anchor - down + 1e-9:
                         step_from = anchor
                     elif up > 0 and hfv >= anchor + up - 1e-9:
                         step_from = anchor
-                if hfv is not None and anchor is None:
-                    anchors[key] = hfv  # first reading: steps count from here
+                first_reading = hfv is not None and anchor is None
+                delivered = True
                 if worse or remind or step_from is not None or (recovered and args.recoveries):
                     level_event = worse or (recovered and args.recoveries)
                     text = alert_text(
@@ -804,13 +918,22 @@ def cmd_watch(args: argparse.Namespace) -> int:
                             step_from if not level_event else None,
                             ref,
                         )
+                        results = []
                         if not (friends and args.no_copy):
-                            send_telegram(msg, as_html=True)  # owner (TELEGRAM_CHAT_ID)
+                            results.append(send_telegram(msg, as_html=True))  # owner
                         for chat in friends:
-                            send_telegram(msg, chat, True)
-                    last_sent[key] = time.time()
-                    if hfv is not None:
-                        anchors[key] = hfv
+                            results.append(send_telegram(msg, chat, True))
+                        delivered = any(results)
+                        if not delivered:
+                            log(f"ALERT NOT DELIVERED for {addr[:8]}… ({chain}); will retry next poll")
+                    if delivered:
+                        last_sent[key] = time.time()
+                        if hfv is not None:
+                            anchors[key] = hfv
+                        state.update(key, anchor=hfv, level=level, ts=last_sent[key])
+                if first_reading and anchors.get(key) is None and hfv is not None:
+                    anchors[key] = hfv  # first ever reading: steps count from here
+                    state.update(key, anchor=hfv, level=level, ts=time.time())
                 # Escalation (emergency push) for your own wallets only.
                 if channels and hfv is not None and key not in notify:
                     if hfv > call_below + HYSTERESIS:
@@ -821,7 +944,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                         log(f"ESCALATION HF {hfv:.3f} ({chain}): {', '.join(done) or 'no channel accepted'}")
                         if done:
                             last_escal[key] = time.time()
-                last_level[key] = level
+                if delivered:
+                    if last_level.get(key) != level and not (worse or remind or step_from is not None):
+                        state.update(key, level=level)  # silent level change: keep it saved
+                    last_level[key] = level
             if args.once:
                 return 0
             time.sleep(args.interval)
